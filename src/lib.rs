@@ -1,9 +1,11 @@
 pub mod ivl;
 mod ivl_ext;
+pub mod obligation;
 
 use ivl::{IVLCmd, IVLCmdKind};
-use slang::ast::{Cmd, CmdKind, Expr};
-use slang_ui::prelude::{slang::Span, *};
+use obligation::Obligation;
+use slang::ast::{Cmd, CmdKind};
+use slang_ui::prelude::*;
 
 pub struct App;
 
@@ -24,11 +26,18 @@ impl slang_ui::Hook for App {
             let cmd = &m.body.clone().unwrap().cmd;
             let ivl = cmd_to_ivlcmd(cmd)?;
 
-            // compute single proof obligation using postcondition true
-            let (oblig, oblig_span, msg) = wp(&ivl, &Expr::bool(true))?;
-
-            // put all obligations into a list of oblications with span for error localication
-            let obligations = vec![(oblig.smt(cx.smt_st())?.as_bool()?, oblig_span, msg)];
+            // compute proof obligations with no additional postconditions yet
+            let obligations = wp(&ivl, Vec::new())?;
+            let obligations = obligations
+                .into_iter()
+                .map(|obligation| {
+                    Ok((
+                        obligation.formula.smt(cx.smt_st())?.as_bool()?,
+                        obligation.span,
+                        obligation.message,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
 
             // open a solver scope for this method
             solver.scope(|solver| {
@@ -37,7 +46,7 @@ impl slang_ui::Hook for App {
                     solver.assert(pre)?;
                 }
 
-                for (soblig, span, msg) in obligations {
+                for (soblig, span, message) in obligations {
                     // open a solver scope for this obligation
                     solver.scope(|solver| {
                         // assert the negation of theobligation
@@ -45,10 +54,10 @@ impl slang_ui::Hook for App {
                         // check sat of !obligation
                         match solver.check_sat()? {
                             smtlib::SatResult::Sat => {
-                                cx.error(span, msg.to_string());
+                                cx.error(span, message.clone());
                             }
                             smtlib::SatResult::Unknown => {
-                                cx.warning(span, format!("{msg}: unknown sat result"));
+                                cx.warning(span, format!("{message}: unknown sat result"));
                             }
                             smtlib::SatResult::Unsat => (),
                         }
@@ -68,16 +77,22 @@ impl slang_ui::Hook for App {
 /// Encode a Cmd into IVL
 fn cmd_to_ivlcmd(cmd: &Cmd) -> Result<IVLCmd> {
     match &cmd.kind {
-        CmdKind::Assert { condition, message } => Ok(IVLCmd::assert(condition, message)),
+        CmdKind::Assert { condition, message } => {
+            Ok(IVLCmd::assert(condition, message).with_span(cmd.span))
+        }
         c => bail!("not yet implemented: cmd_to_ivlcmd {c:?}"),
     }
 }
 
 /// Compute the weakest precondition of IVL program
-fn wp(ivl: &IVLCmd, post: &Expr) -> Result<(Expr, Span, String)> {
+fn wp(ivl: &IVLCmd, mut post: Vec<Obligation>) -> Result<Vec<Obligation>> {
     match &ivl.kind {
         IVLCmdKind::Assert { condition, message } => {
-            Ok((condition.clone(), condition.span, message.clone()))
+            post.insert(
+                0,
+                Obligation::new(condition.clone(), ivl.span, message.clone()),
+            );
+            Ok(post)
         }
         c => bail!("not yet implemented: wp of {:?}", c),
     }
