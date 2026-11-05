@@ -175,6 +175,12 @@ At minimum, the treatment of division and remainder by zero must be confirmed.
 Safety checks should be represented as labelled obligations so they retain the
 location of the expression that generated them.
 
+For quantified expressions, the encoding conservatively requires the body to
+be well-defined for every value of the bound variables. Consequently, both
+`forall x :: G` and `exists x :: G` generate the safety condition
+`forall x :: def(G)`. This may reject some safe existential formulas, but it
+preserves soundness; completeness is not required for this project.
+
 Open questions:
 
 - Which operators other than division and remainder are partial?
@@ -234,4 +240,3 @@ before implementation continues:
 The exact connection between the final return expression and postconditions is
 an internal Core Feature A decision. Core Feature B only needs to propagate the
 post-obligation list it receives.
-

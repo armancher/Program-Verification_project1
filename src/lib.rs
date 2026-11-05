@@ -1,10 +1,11 @@
 pub mod ivl;
 mod ivl_ext;
 pub mod obligation;
+mod well_definedness;
 
 use ivl::{IVLCmd, IVLCmdKind};
 use obligation::Obligation;
-use slang::ast::{Cmd, CmdKind};
+use slang::ast::{Cmd, CmdKind, Expr};
 use slang_ui::prelude::*;
 
 pub struct App;
@@ -77,11 +78,23 @@ impl slang_ui::Hook for App {
 /// Encode a Cmd into IVL
 fn cmd_to_ivlcmd(cmd: &Cmd) -> Result<IVLCmd> {
     match &cmd.kind {
-        CmdKind::Assert { condition, message } => {
-            Ok(IVLCmd::assert(condition, message).with_span(cmd.span))
-        }
+        CmdKind::Assert { condition, message } => Ok(prepend_checks(
+            condition,
+            IVLCmd::assert(condition, message).with_span(cmd.span),
+        )),
+        CmdKind::Assume { condition } => Ok(prepend_checks(
+            condition,
+            IVLCmd::assume(condition).with_span(cmd.span),
+        )),
         c => bail!("not yet implemented: cmd_to_ivlcmd {c:?}"),
     }
+}
+
+/// Prepend the checks required to evaluate `expr` to `command`.
+fn prepend_checks(expr: &Expr, command: IVLCmd) -> IVLCmd {
+    let mut commands = well_definedness::checks(expr);
+    commands.push(command);
+    IVLCmd::seqs(&commands)
 }
 
 /// Compute the weakest precondition of IVL program
