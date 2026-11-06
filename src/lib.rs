@@ -1,14 +1,29 @@
 pub mod ivl;
 mod ivl_ext;
 pub mod obligation;
+mod substitution;
 mod well_definedness;
+
+#[cfg(test)]
+mod translation_tests;
 
 use ivl::{IVLCmd, IVLCmdKind};
 use obligation::Obligation;
-use slang::ast::{Cmd, CmdKind, Expr};
+use slang::ast::{Case, Cmd, CmdKind, Expr, ExprKind, Method, Quantifier, Specification, Var};
 use slang_ui::prelude::*;
 
 pub struct App;
+
+/// Result of translating a method into the information needed for verification.
+///
+/// The executable body is represented in IVL, while the expression of the
+/// final `return` is retained separately for substitution of `result` in
+/// postconditions. This is sufficient while returns are restricted to the end
+/// of a Core Feature A method.
+struct EncodedMethod {
+    body: IVLCmd,
+    return_expr: Option<Expr>,
+}
 
 impl slang_ui::Hook for App {
     fn analyze(&self, cx: &slang_ui::Context, file: &slang::SourceFile) -> Result<()> {
@@ -17,18 +32,13 @@ impl slang_ui::Hook for App {
 
         // iterate all methods
         for m in file.methods() {
-            // convert all the preconditions into smt
-            let pres: Vec<smtlib::Bool<'_>> = m
-                .requires()
-                .map(|pre| Ok(pre.smt(cx.smt_st())?.as_bool()?))
-                .collect::<Result<_>>()?;
+            // Convert the method body to IVL and retain its final return value
+            // so that `result` can be replaced in postconditions.
+            let encoded = encode_method(m.as_ref())?;
 
-            // get method body, convert to IVL
-            let cmd = &m.body.clone().unwrap().cmd;
-            let ivl = cmd_to_ivlcmd(cmd)?;
-
-            // compute proof obligations with no additional postconditions yet
-            let obligations = wp(&ivl, Vec::new())?;
+            // Encode the complete method contract into independent,
+            // source-labelled proof obligations.
+            let obligations = method_obligations(m.as_ref(), &encoded)?;
             let obligations = obligations
                 .into_iter()
                 .map(|obligation| {
@@ -39,18 +49,22 @@ impl slang_ui::Hook for App {
                     ))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let parameter_anchor = parameter_declaration_anchor(m.as_ref())
+                .map(|anchor| -> Result<_> { Ok(anchor.smt(cx.smt_st())?.as_bool()?) })
+                .transpose()?;
 
             // open a solver scope for this method
             solver.scope(|solver| {
-                // assert all preconditions once per method
-                for pre in pres {
-                    solver.assert(pre)?;
+                // Keep parameter declarations in the method scope so they are
+                // available while every individual obligation is checked.
+                if let Some(anchor) = parameter_anchor {
+                    solver.assert(anchor)?;
                 }
 
                 for (soblig, span, message) in obligations {
                     // open a solver scope for this obligation
                     solver.scope(|solver| {
-                        // assert the negation of theobligation
+                        // assert the negation of the obligation
                         solver.assert(!soblig)?;
                         // check sat of !obligation
                         match solver.check_sat()? {
@@ -75,7 +89,186 @@ impl slang_ui::Hook for App {
     }
 }
 
-/// Encode a Cmd into IVL
+/// Builds a tautology that forces SMT declaration of all method parameters.
+///
+/// The `smtlib` dependency normally declares free constants automatically when
+/// an assertion is submitted. Its constant collector does not currently visit
+/// the body of a quantifier, however, so a parameter used only inside the
+/// `forall` introduced for `havoc` would remain undeclared. Asserting one
+/// conjunction such as `(x == x) && (y == y)` in the method scope makes those
+/// declarations available to every obligation without constraining their
+/// values or creating additional proof obligations.
+fn parameter_declaration_anchor(method: &Method) -> Option<Expr> {
+    method
+        .args
+        .iter()
+        .map(|argument| {
+            let parameter = Expr::ident(argument.name.as_str(), &argument.ty);
+            parameter.eq(&parameter)
+        })
+        .reduce(|parameters, parameter| parameters.and(&parameter))
+}
+
+/// Encodes a Core Feature A method.
+///
+/// A value-returning method must end in `return <expr>`. The returned
+/// expression is cloned with its source span intact and stored outside the
+/// IVL. Later, method postconditions can replace `result` with this expression
+/// before weakest-precondition propagation.
+fn encode_method(method: &Method) -> Result<EncodedMethod> {
+    let body = method
+        .body
+        .as_ref()
+        .ok_or_else(|| eyre!("method `{}` has no body", method.name))?;
+    let return_expr = final_return_expr(&body.cmd).cloned();
+
+    if method.return_ty.is_some() && return_expr.is_none() {
+        bail!("method `{}` must end with a return expression", method.name);
+    }
+
+    Ok(EncodedMethod {
+        body: cmd_to_ivlcmd(&body.cmd)?,
+        return_expr,
+    })
+}
+
+/// Builds all proof obligations for one encoded method.
+///
+/// The construction mirrors the method-declaration encoding
+/// `assume requires; body; assert ensures`, while keeping every diagnostic
+/// source separate:
+///
+/// 1. well-definedness checks for `ensures` and the postconditions themselves
+///    form the continuation after the body;
+/// 2. weakest-precondition propagation moves that continuation through the
+///    body;
+/// 3. well-definedness checks and formulas from `requires` restrict the
+///    resulting obligations;
+/// 4. the same well-definedness checks for `requires` are also prepended as
+///    independent entry obligations.
+///
+/// Multiple postconditions are not encoded as sequential assertions. They are
+/// independent obligations, so failure of one postcondition does not suppress
+/// diagnostics for another one.
+fn method_obligations(method: &Method, encoded: &EncodedMethod) -> Result<Vec<Obligation>> {
+    let mut ensure_checks = Vec::new();
+    let mut postconditions = Vec::new();
+
+    for specification in &method.specifications {
+        let Specification::Ensures { span, expr } = specification else {
+            continue;
+        };
+
+        // Compute checks before replacing `result`. The returned expression is
+        // evaluated by the return command, whose own checks are already in the
+        // IVL body; traversing it again here would duplicate those checks.
+        let checks: Vec<_> = check_obligations(expr)
+            .into_iter()
+            .map(|mut obligation| {
+                if let Some(return_expr) = &encoded.return_expr {
+                    obligation.formula =
+                        substitution::substitute_result(&obligation.formula, return_expr);
+                }
+                obligation
+            })
+            .collect();
+        ensure_checks.extend(checks.iter().cloned());
+
+        let formula = match &encoded.return_expr {
+            Some(return_expr) => substitution::substitute_result(expr, return_expr),
+            None => expr.clone(),
+        };
+        let postcondition =
+            Obligation::new(formula, *span, "Postcondition might not hold".to_owned());
+
+        // Once this postcondition's checks have been proved, their formulas
+        // are available while proving the postcondition itself. Checks from a
+        // different `ensures` are deliberately not assumed here.
+        let mut guarded_postcondition = vec![postcondition];
+        for check in checks.iter().rev() {
+            guarded_postcondition = imply_obligations(&check.formula, guarded_postcondition);
+        }
+        postconditions.extend(guarded_postcondition);
+    }
+
+    // Check all postconditions' well-definedness before checking their truth,
+    // but preserve each check and each postcondition as a distinct obligation.
+    ensure_checks.extend(postconditions);
+    let mut obligations = wp_obligations(&encoded.body, ensure_checks)?;
+
+    // A precondition is assumed, but evaluating it must itself be safe. Keep
+    // these checks as independent entry obligations.
+    let mut require_checks = Vec::new();
+    for specification in &method.specifications {
+        if let Specification::Requires { expr, .. } = specification {
+            require_checks.extend(check_obligations(expr));
+        }
+    }
+
+    // After the checks have been proved, both their formulas and all
+    // preconditions can be used for every body and postcondition obligation.
+    // Nested implications are equivalent to one conjunction in the antecedent:
+    // `D1 ==> (D2 ==> (R1 ==> (R2 ==> G)))`
+    // equals `(D1 && D2 && R1 && R2) ==> G`.
+    let mut method_assumptions: Vec<_> = require_checks
+        .iter()
+        .map(|check| check.formula.clone())
+        .collect();
+    method_assumptions.extend(method.requires().cloned());
+    for assumption in method_assumptions.iter().rev() {
+        obligations = imply_obligations(assumption, obligations);
+    }
+
+    require_checks.extend(obligations);
+    Ok(require_checks)
+}
+
+/// Converts generated expression-safety assertions into labelled obligations.
+///
+/// The conversion deliberately does not sequence the assertions through
+/// [`wp_obligations`]: each partial operation remains independently reportable,
+/// while guards already present in its formula preserve conditional evaluation.
+fn check_obligations(expr: &Expr) -> Vec<Obligation> {
+    well_definedness::checks(expr)
+        .into_iter()
+        .map(|check| {
+            let IVLCmdKind::Assert { condition, message } = check.kind else {
+                unreachable!("well-definedness checks must be IVL assertions");
+            };
+            Obligation::new(condition, check.span, message)
+        })
+        .collect()
+}
+
+/// Finds the expression returned by the final command of a method body.
+///
+/// Sequential commands may be nested by the parser, so only the final command
+/// of a sequence is inspected recursively. Returns elsewhere are intentionally
+/// ignored because early returns are outside Core Feature A.
+fn final_return_expr(cmd: &Cmd) -> Option<&Expr> {
+    match &cmd.kind {
+        CmdKind::Return { expr } => expr.as_ref(),
+        CmdKind::Seq(_, second) => final_return_expr(second),
+        _ => None,
+    }
+}
+
+/// Encodes a slang command into IVL.
+///
+/// The encoding currently:
+/// - inserts well-definedness assertions before evaluated expressions;
+/// - translates initialized variable definitions into assignments;
+/// - translates uninitialized variable definitions into havoc commands;
+/// - preserves the source order of sequential commands.
+/// - encodes ordered matches so that only the first enabled case runs and an
+///   unmatched execution continues after the match.
+/// - translates a final return into expression-safety checks followed by a
+///   no-op; its value is retained separately by [`encode_method`].
+///
+/// Each original command retains its source span. Generated safety assertions
+/// retain the span of the partial expression that caused them.
+///
+/// Returns an error for command kinds that are not supported yet.
 fn cmd_to_ivlcmd(cmd: &Cmd) -> Result<IVLCmd> {
     match &cmd.kind {
         CmdKind::Assert { condition, message } => Ok(prepend_checks(
@@ -86,8 +279,54 @@ fn cmd_to_ivlcmd(cmd: &Cmd) -> Result<IVLCmd> {
             condition,
             IVLCmd::assume(condition).with_span(cmd.span),
         )),
+        CmdKind::Assignment { name, expr } => Ok(prepend_checks(
+            expr,
+            IVLCmd::assign(name, expr).with_span(cmd.span),
+        )),
+        CmdKind::VarDefinition { name, ty, expr, .. } => match expr {
+            Some(expr) => Ok(prepend_checks(
+                expr,
+                IVLCmd::assign(name, expr).with_span(cmd.span),
+            )),
+            None => Ok(IVLCmd::havoc(name, ty).with_span(cmd.span)),
+        },
+        CmdKind::Seq(first, second) => {
+            let first = cmd_to_ivlcmd(first)?;
+            let second = cmd_to_ivlcmd(second)?;
+            Ok(first.seq(&second).with_span(cmd.span))
+        }
+        CmdKind::Match { body } => Ok(cases_to_ivl(&body.cases)?.with_span(cmd.span)),
+        CmdKind::Return { expr } => match expr {
+            Some(expr) => Ok(prepend_checks(expr, IVLCmd::nop().with_span(cmd.span))),
+            None => Ok(IVLCmd::nop().with_span(cmd.span)),
+        },
         c => bail!("not yet implemented: cmd_to_ivlcmd {c:?}"),
     }
+}
+
+/// Encodes ordered cases as nested choices.
+///
+/// A guard is evaluated only after all preceding guards were false. If no
+/// guard is enabled, the resulting no-op lets execution continue after the
+/// match.
+fn cases_to_ivl(cases: &[Case]) -> Result<IVLCmd> {
+    let Some((first, remaining)) = cases.split_first() else {
+        return Ok(IVLCmd::nop());
+    };
+
+    let command = cmd_to_ivlcmd(&first.cmd)?;
+    let enabled = IVLCmd::assume(&first.condition)
+        .with_span(first.condition.span)
+        .seq(&command);
+
+    let remaining = cases_to_ivl(remaining)?;
+    let negated_condition = !first.condition.clone();
+    let disabled = IVLCmd::assume(&negated_condition)
+        .with_span(first.condition.span)
+        .seq(&remaining);
+
+    let choice = enabled.nondet(&disabled);
+    Ok(prepend_checks(&first.condition, choice))
 }
 
 /// Prepend the checks required to evaluate `expr` to `command`.
@@ -97,16 +336,77 @@ fn prepend_checks(expr: &Expr, command: IVLCmd) -> IVLCmd {
     IVLCmd::seqs(&commands)
 }
 
-/// Compute the weakest precondition of IVL program
-fn wp(ivl: &IVLCmd, mut post: Vec<Obligation>) -> Result<Vec<Obligation>> {
+/// Propagates labelled obligations backwards through an IVL command.
+///
+/// This is the source-labelled, list-based counterpart of the set-based
+/// weakest-precondition transformer. Existing obligation spans and messages
+/// are preserved while only their formulas are transformed.
+fn wp_obligations(ivl: &IVLCmd, post: Vec<Obligation>) -> Result<Vec<Obligation>> {
     match &ivl.kind {
         IVLCmdKind::Assert { condition, message } => {
-            post.insert(
+            // Treat an assertion as `assert condition; assume condition`.
+            // This preserves safety while preventing failures of this
+            // assertion from causing cascading diagnostics later.
+            let mut obligations = imply_obligations(condition, post);
+            obligations.insert(
                 0,
                 Obligation::new(condition.clone(), ivl.span, message.clone()),
             );
-            Ok(post)
+            Ok(obligations)
         }
-        c => bail!("not yet implemented: wp of {:?}", c),
+        IVLCmdKind::Assume { condition } => Ok(imply_obligations(condition, post)),
+        IVLCmdKind::Assignment { name, expr } => Ok(post
+            .into_iter()
+            .map(|mut obligation| {
+                obligation.formula =
+                    substitution::substitute_free_ident(&obligation.formula, name.as_str(), expr);
+                obligation
+            })
+            .collect()),
+        IVLCmdKind::Havoc { name, ty } => {
+            let variable = Var {
+                span: name.span,
+                name: name.clone(),
+                ty: ty.clone(),
+            };
+            Ok(post
+                .into_iter()
+                .map(|mut obligation| {
+                    let formula_span = obligation.formula.span;
+                    obligation.formula = Expr::quantifier(
+                        Quantifier::Forall,
+                        std::slice::from_ref(&variable),
+                        &obligation.formula,
+                    )
+                    .with_span(formula_span);
+                    obligation
+                })
+                .collect())
+        }
+        IVLCmdKind::Seq(first, second) => {
+            let post = wp_obligations(second, post)?;
+            wp_obligations(first, post)
+        }
+        IVLCmdKind::NonDet(left, right) => {
+            let mut obligations = wp_obligations(left, post.clone())?;
+            obligations.extend(wp_obligations(right, post)?);
+            Ok(obligations)
+        }
     }
+}
+
+/// Restricts every downstream obligation to executions satisfying `condition`.
+fn imply_obligations(condition: &Expr, obligations: Vec<Obligation>) -> Vec<Obligation> {
+    if matches!(condition.kind, ExprKind::Bool(true)) {
+        return obligations;
+    }
+
+    obligations
+        .into_iter()
+        .map(|mut obligation| {
+            let formula_span = obligation.formula.span;
+            obligation.formula = condition.imp(&obligation.formula).with_span(formula_span);
+            obligation
+        })
+        .collect()
 }

@@ -1,7 +1,8 @@
 # Shared interface handoff for Core Feature B
 
-Status: coordination note for design work. Core Feature A and the shared
-verification-condition engine are not yet implemented.
+Status: coordination note for design work. The Core Feature A foundation and
+the shared verification-condition engine are implemented; loop support remains
+to be added by Core Feature B.
 
 This document contains only the information needed to start designing Core
 Feature B and the decisions that affect both contributors. Decisions local to
@@ -10,32 +11,31 @@ Core Feature B owner.
 
 ## Current implementation status
 
-The repository is still close to the original template.
+The shared loop-free translation and obligation-propagation foundation is now
+implemented.
 
 Currently implemented:
 
 - parsing and type checking through the provided `slang` library;
-- translation of one slang `assert` into IVL;
-- generation of one labelled obligation for that assertion;
-- conversion of a list of obligations to SMT;
+- translation of Core A declarations, assignments, assumptions, assertions,
+  sequences, ordered matches, and final returns into IVL;
+- expression-safety assertions for division and modulo;
+- ordered-match fall-through and first-enabled-case semantics;
+- labelled-obligation propagation through every existing IVL command;
+- capture-avoiding assignment substitution and universal havoc propagation;
+- method-contract obligations, including precondition implications,
+  reusable well-definedness assumptions, independent postcondition checks, and
+  capture-avoiding `result` substitution;
 - independent solver checks and source-labelled diagnostics;
-- preservation of the source command span for the translated assertion.
+- preservation of source spans through translation and propagation.
 
 Not yet implemented:
 
-- sequential command translation;
-- weakest-precondition propagation through sequences;
-- assignments and local variable declarations;
-- `assume` and `havoc` propagation;
-- `NonDet` propagation;
-- method postconditions and final returns;
-- ordered `match` translation;
-- expression-safety obligations;
 - loop translation and invariant checking.
 
-Core Feature B design can begin now, but implementation against the shared
-engine may need to wait for the relevant base cases or be developed on an
-agreed interface.
+Core Feature B can now reuse the shared translation for loop bodies and the
+existing propagation rules for `Assert`, `Assume`, `Assignment`, `Havoc`,
+`Seq`, and `NonDet`.
 
 ## Existing IVL
 
@@ -73,8 +73,8 @@ Obligation
 ```
 
 The verifier passes `Vec<Obligation>` through the verification-condition
-generator and checks each resulting obligation independently in the method's
-precondition context.
+generator and checks each resulting obligation independently. Method
+preconditions are already embedded as implications in the relevant formulas.
 
 Formulas remain slang `Expr` values until the analysis phase converts them to
 SMT. Loop obligations should use the same representation rather than invoking
@@ -83,8 +83,11 @@ the solver directly from the loop translation.
 The intended shared contract is that an IVL command transforms the list of
 properties that must hold after it into the list that must hold before it. Core
 Feature B should therefore accept and propagate an arbitrary continuation list;
-it does not need to know how Core Feature A constructs `ensures` obligations or
-connects a final return expression to them.
+it does not need to know how Core Feature A constructs `ensures` obligations.
+Core Feature A retains the final return expression as method-level metadata and
+substitutes it for `result` in postconditions before propagation. The
+shared IVL therefore needs no dedicated return command or synthetic result
+variable.
 
 ## Source locations and diagnostics
 
@@ -156,17 +159,16 @@ Before Core Feature B code is integrated, both contributors must agree whether
 to expose them as crate-visible functions or move translation and obligation
 generation into dedicated modules.
 
-## Match and loop exit are different
+## Match and loop cases
 
-The provisional Core Feature A decision is:
+An ordered `match` executes its first enabled case. If no case is enabled, it
+behaves as a no-op and execution continues after the match. This fall-through
+behavior is required by the `fib_iter` example in the project README.
 
-- a `match` with no enabled case makes that execution path unreachable;
-- a `loop` with no enabled case terminates normally and execution continues
-  after the loop.
-
-The `match` decision must still be confirmed from the course semantics or with
-the instructors. The distinction matters because both constructs use the same
-`Cases` AST type but do not necessarily have the same no-enabled-guard behavior.
+A loop with no enabled case also continues after the loop, but loop branch
+selection and invariant handling remain Core Feature B concerns. Although both
+constructs use the same `Cases` AST type, their complete encodings should not
+be assumed to be identical.
 
 ## Documentation expectations
 
@@ -203,12 +205,10 @@ The following choices affect the shared engine and should be agreed together:
    construct expands into multiple IVL commands.
 5. Whether `Cmd::assigned_vars()` is sufficient as the shared modified-variable
    analysis, including deduplication and variable types.
-6. Confirmation of the provisional no-enabled-case semantics for `match`, while
-   keeping it distinct from normal loop exit.
+6. Preservation of ordered-match fall-through when no case is enabled.
 7. Which part of the common expression-safety traversal is reused for loop
    guards, invariants, and loop bodies.
 
 The exact encoding of partial correctness, internal helper functions, and the
 Core Feature B test cases are local Core Feature B decisions and are
 intentionally not prescribed here.
-
