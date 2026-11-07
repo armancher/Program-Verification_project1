@@ -6,6 +6,8 @@ This directory documents the design and implementation of the slang verifier.
   loop-free methods.
 - [Core Feature B handoff](core-b-handoff.md): current shared interfaces and
   coordination notes for starting the loop implementation.
+- [Custom type definitions](domains.md): SMT encoding, axiom pipeline, and
+  integration with the shared solver interface.
 - `architecture.md`: shared architecture documentation, to be added once the
   common design has been reviewed by both contributors.
 

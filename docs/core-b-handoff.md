@@ -80,6 +80,14 @@ Formulas remain slang `Expr` values until the analysis phase converts them to
 SMT. Loop obligations should use the same representation rather than invoking
 the solver directly from the loop translation.
 
+The analysis phase now converts formulas with `encode_obligations` and checks
+them through the shared `verify_obligations` helper. The helper returns the
+obligations proved valid; method verification intentionally ignores that
+return value, while domain verification retains proved axiom-safety lemmas.
+This does not change the interface required by Core Feature B: loop encoding
+still only produces `Vec<Obligation>`. Core Feature C should make shared
+solver-result diagnostic changes inside `verify_obligations`.
+
 The intended shared contract is that an IVL command transforms the list of
 properties that must hold after it into the list that must hold before it. Core
 Feature B should therefore accept and propagate an arbitrary continuation list;
