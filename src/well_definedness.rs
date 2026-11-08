@@ -10,14 +10,14 @@ use slang_ui::prelude::*;
 struct Check {
     condition: Expr,
     span: Span,
-    message: &'static str,
+    message: String,
 }
 
 /// Returns IVL assertions to execute before evaluating `expr`.
 pub(crate) fn assertion_commands(expr: &Expr) -> Vec<IVLCmd> {
     collect(expr)
         .into_iter()
-        .map(|check| IVLCmd::assert(&check.condition, check.message).with_span(check.span))
+        .map(|check| IVLCmd::assert(&check.condition, &check.message).with_span(check.span))
         .collect()
 }
 
@@ -29,7 +29,7 @@ pub(crate) fn assertion_commands(expr: &Expr) -> Vec<IVLCmd> {
 pub(crate) fn proof_obligations(expr: &Expr) -> Vec<Obligation> {
     collect(expr)
         .into_iter()
-        .map(|check| Obligation::new(check.condition, check.span, check.message.to_owned()))
+        .map(|check| Obligation::new(check.condition, check.span, check.message))
         .collect()
 }
 
@@ -53,8 +53,8 @@ fn collect_checks(expr: &Expr, guard: Option<&Expr>, checks: &mut Vec<Check>) {
             collect_checks(right, guard, checks);
 
             let message = match op {
-                Op::Div => Some("Division by zero might occur"),
-                Op::Mod => Some("Modulo by zero might occur"),
+                Op::Div => Some(format!("Division by zero: `{right}` might be zero")),
+                Op::Mod => Some(format!("Modulo by zero: `{right}` might be zero")),
                 _ => None,
             };
 
@@ -125,10 +125,11 @@ fn collect_checks(expr: &Expr, guard: Option<&Expr>, checks: &mut Vec<Check>) {
 
             for requirement in function.requires() {
                 let requirement = substitution::substitute_free_idents(requirement, &substitutions);
+                let message = format!("Precondition `{requirement}` might not hold");
                 checks.push(Check {
                     condition: apply_guard(call_guard.as_ref(), &requirement),
                     span: expr.span,
-                    message: "Function precondition might not hold",
+                    message,
                 });
             }
         }
