@@ -250,7 +250,7 @@ where
             smtlib::SatResult::Sat => cx.error(obligation.span, obligation.message),
             smtlib::SatResult::Unknown => cx.warning(
                 obligation.span,
-                format!("{}: unknown sat result", obligation.message),
+                format!("{}: the solver could not decide this", obligation.message),
             ),
         }
     }
