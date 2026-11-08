@@ -1,4 +1,5 @@
 use crate::ivl::IVLCmd;
+use crate::obligation::Obligation;
 use slang::{
     ast::{Expr, ExprKind, Op, Quantifier},
     Span,
@@ -11,15 +12,30 @@ struct Check {
     message: &'static str,
 }
 
-/// Returns the IVL assertions required before evaluating `expr`.
-pub(crate) fn checks(expr: &Expr) -> Vec<IVLCmd> {
-    let mut checks = Vec::new();
-    collect_checks(expr, None, &mut checks);
-
-    checks
+/// Returns IVL assertions to execute before evaluating `expr`.
+pub(crate) fn assertion_commands(expr: &Expr) -> Vec<IVLCmd> {
+    collect(expr)
         .into_iter()
         .map(|check| IVLCmd::assert(&check.condition, check.message).with_span(check.span))
         .collect()
+}
+
+/// Returns independently reportable proof obligations for evaluating `expr`.
+///
+/// Contracts and domain axioms are not executable commands, so their safety
+/// conditions bypass IVL while retaining the same formulas, source spans, and
+/// diagnostic messages used by [`assertion_commands`].
+pub(crate) fn proof_obligations(expr: &Expr) -> Vec<Obligation> {
+    collect(expr)
+        .into_iter()
+        .map(|check| Obligation::new(check.condition, check.span, check.message.to_owned()))
+        .collect()
+}
+
+fn collect(expr: &Expr) -> Vec<Check> {
+    let mut checks = Vec::new();
+    collect_checks(expr, None, &mut checks);
+    checks
 }
 
 fn collect_checks(expr: &Expr, guard: Option<&Expr>, checks: &mut Vec<Check>) {

@@ -1,3 +1,103 @@
+//! # Slang verifier
+//!
+//! This crate implements a source-labelled verification pipeline for slang
+//! programs. Parsing and type checking are provided by `slang`; this crate
+//! lowers the checked AST to an intermediate verification language (IVL),
+//! propagates proof obligations backwards, converts them to SMT, and reports
+//! failed obligations at their source locations.
+//!
+//! ## Core Feature A: loop-free methods
+//!
+//! Core Feature A provides the shared foundation for verifying a method whose
+//! body contains declarations, assignments, sequences, `assume`, `assert`,
+//! ordered `match` commands, contracts, and an optional final `return`.
+//!
+//! The verification pipeline is:
+//!
+//! ```text
+//! checked slang AST
+//!     -> source-spanned IVL commands
+//!     -> labelled proof obligations
+//!     -> SMT formulas
+//!     -> independent solver checks and diagnostics
+//! ```
+//!
+//! ### AST and IVL encoding
+//!
+//! Initialized declarations and assignments become IVL assignments;
+//! uninitialized declarations become `Havoc`. Sequences retain source order.
+//! An ordered `match` is encoded as nested nondeterministic choices: a guard is
+//! considered only after all earlier guards were false, and execution falls
+//! through when no guard is enabled.
+//!
+//! A final return expression is retained in `EncodedMethod` rather than in a
+//! dedicated IVL command. It is substituted capture-avoidantly for `result`
+//! in each postcondition. This representation relies on the Core A restriction
+//! that a value-returning method ends with its return command.
+//!
+//! ### Proof obligations
+//!
+//! Every property is represented by an [`Obligation`] containing its formula,
+//! source span, and failure message. Obligations remain slang expressions
+//! until `encode_obligations` converts them to SMT. Keeping a list of
+//! obligations preserves separate diagnostics for assertions, expression
+//! safety, postconditions, and loop invariants.
+//!
+//! `wp_obligations` propagates an arbitrary continuation backwards through
+//! IVL. In particular:
+//!
+//! - `Assume F` changes each downstream property `G` into `F ==> G`;
+//! - `Assert F` creates an obligation for `F` and also guards downstream
+//!   properties with `F`, preventing cascading diagnostics;
+//! - assignments use capture-avoiding substitution of free occurrences;
+//! - havoc universally quantifies the affected variable;
+//! - sequences are processed backwards and nondeterministic choices preserve
+//!   obligations from every branch.
+//!
+//! ### Contracts
+//!
+//! Preconditions restrict body and postcondition obligations rather than being
+//! asserted globally in the solver. Their well-definedness properties are
+//! checked independently and, once established, are available when proving
+//! subsequent obligations. Every postcondition and each of its safety checks
+//! remains a distinct exit obligation; one failed `ensures` therefore does not
+//! suppress diagnostics for another.
+//!
+//! Method parameters are made visible to SMT once per method using a
+//! tautological declaration anchor. This works around the dependency's failure
+//! to collect free constants occurring only inside a generated quantifier and
+//! does not constrain parameter values.
+//!
+//! ### Expression safety
+//!
+//! Before an expression is evaluated, `well_definedness` generates checks
+//! for division and remainder by zero. Executable expressions receive IVL
+//! assertions, while contracts and axioms receive direct proof obligations.
+//! For quantified expressions the implementation conservatively requires the
+//! body to be well-defined for every bound value. This is sound but may be
+//! incomplete for existential formulas, which is permitted by the project
+//! requirements.
+//!
+//! ### Source locations and diagnostics
+//!
+//! Locations flow from the slang AST to IVL commands and then to obligations.
+//! `verify_obligations` checks the negation of every property in its own
+//! solver scope: `unsat` proves it, `sat` reports its stored error, and
+//! `unknown` produces a warning. Independent scopes prevent one obligation
+//! from becoming an assumption for an unrelated one.
+//!
+//! ### Scope and tests
+//!
+//! Core Feature A deliberately excludes method calls, recursion, early
+//! returns, and user-defined functions. Loop verification and domain support
+//! are layered on the same shared obligation engine.
+//!
+//! Unit tests in `translation_tests` exercise every IVL propagation rule,
+//! ordered matches, contracts, return handling, and capture avoidance.
+//! End-to-end examples in `tests/core-a-*.slang` cover both successful and
+//! failing verification, including the examples supplied by the assignment.
+
+mod domains;
 pub mod ivl;
 mod ivl_ext;
 mod loops;
@@ -30,8 +130,45 @@ struct EncodedMethod {
 
 impl slang_ui::Hook for App {
     fn analyze(&self, cx: &slang_ui::Context, file: &slang::SourceFile) -> Result<()> {
+        // Parsing and type-checking diagnostics have already been reported by
+        // slang-ui. Do not send unresolved AST nodes to the SMT solver.
+        if file.contains_error() {
+            return Ok(());
+        }
+
         // get reference to z3 solver
         let mut solver = cx.solver()?;
+
+        // Domain declarations belong to the whole source file and must remain
+        // available while every method and proof obligation is checked. The
+        // smtlib wrapper has no public, tracked operation dedicated solely to
+        // declaring a sort: `declare_fun` also declares every sort appearing
+        // in the function signature. Each private zero-argument domain anchor
+        // therefore forces its result sort to be declared before the actual
+        // uninterpreted domain functions are registered.
+        for declaration in domains::declarations(file, cx.smt_st())? {
+            solver.declare_fun(&declaration)?;
+        }
+
+        // Domain-axiom safety is proved before any axiom is available, which
+        // prevents circular justification. Proven checks are retained as
+        // global lemmas; failed or unknown checks are only reported.
+        let axioms = domains::axioms(file);
+        let axiom_checks = axioms
+            .iter()
+            .flat_map(|axiom| well_definedness::proof_obligations(&axiom.expr))
+            .collect();
+        let axiom_checks = encode_obligations(cx, axiom_checks)?;
+        let proved_checks = verify_obligations(cx, &mut solver, axiom_checks)?;
+        for check in proved_checks {
+            solver.assert(check.formula.smt(cx.smt_st())?.as_bool()?)?;
+        }
+
+        // Axioms are trusted domain assumptions rather than properties to
+        // prove. They remain in the file-wide scope for every method.
+        for axiom in axioms {
+            solver.assert(axiom.expr.smt(cx.smt_st())?.as_bool()?)?;
+        }
 
         // iterate all methods
         for m in file.methods() {
@@ -42,16 +179,7 @@ impl slang_ui::Hook for App {
             // Encode the complete method contract into independent,
             // source-labelled proof obligations.
             let obligations = method_obligations(m.as_ref(), &encoded)?;
-            let obligations = obligations
-                .into_iter()
-                .map(|obligation| {
-                    Ok((
-                        obligation.formula.smt(cx.smt_st())?.as_bool()?,
-                        obligation.span,
-                        obligation.message,
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let obligations = encode_obligations(cx, obligations)?;
             let parameter_anchor = parameter_declaration_anchor(m.as_ref())
                 .map(|anchor| -> Result<_> { Ok(anchor.smt(cx.smt_st())?.as_bool()?) })
                 .transpose()?;
@@ -64,25 +192,7 @@ impl slang_ui::Hook for App {
                     solver.assert(anchor)?;
                 }
 
-                for (soblig, span, message) in obligations {
-                    // open a solver scope for this obligation
-                    solver.scope(|solver| {
-                        // assert the negation of the obligation
-                        solver.assert(!soblig)?;
-                        // check sat of !obligation
-                        match solver.check_sat()? {
-                            smtlib::SatResult::Sat => {
-                                cx.error(span, message.clone());
-                            }
-                            smtlib::SatResult::Unknown => {
-                                cx.warning(span, format!("{message}: unknown sat result"));
-                            }
-                            smtlib::SatResult::Unsat => (),
-                        }
-
-                        Ok(())
-                    })?;
-                }
+                let _ = verify_obligations(cx, solver, obligations)?;
 
                 Ok(())
             })?;
@@ -90,6 +200,67 @@ impl slang_ui::Hook for App {
 
         Ok(())
     }
+}
+
+/// Verifies labelled obligations and returns exactly those proved valid.
+///
+/// Each negated formula is checked in its own temporary solver scope. A
+/// negation that is unsatisfiable proves the original obligation; satisfiable
+/// and unknown results are reported and are not returned to the caller.
+fn verify_obligations<'st, B>(
+    cx: &slang_ui::Context,
+    solver: &mut smtlib::Solver<'st, B>,
+    obligations: Vec<EncodedObligation<'st>>,
+) -> std::result::Result<Vec<Obligation>, smtlib::Error>
+where
+    B: smtlib::Backend,
+{
+    let mut proved = Vec::new();
+
+    for encoded in obligations {
+        let obligation = encoded.source;
+        let result = solver.scope(|solver| {
+            solver.assert(!encoded.formula)?;
+            solver.check_sat()
+        })?;
+
+        match result {
+            smtlib::SatResult::Unsat => proved.push(obligation),
+            smtlib::SatResult::Sat => cx.error(obligation.span, obligation.message),
+            smtlib::SatResult::Unknown => cx.warning(
+                obligation.span,
+                format!("{}: unknown sat result", obligation.message),
+            ),
+        }
+    }
+
+    Ok(proved)
+}
+
+/// An obligation whose slang formula has been converted to SMT.
+struct EncodedObligation<'st> {
+    formula: smtlib::Bool<'st>,
+    source: Obligation,
+}
+
+/// Converts obligation formulas to SMT before entering solver scopes.
+///
+/// SMT scopes can propagate only [`smtlib::Error`], while expression
+/// conversion can also fail with slang translation errors. Keeping this phase
+/// separate preserves those errors without complicating solver-scope code.
+fn encode_obligations<'st>(
+    cx: &'st slang_ui::Context,
+    obligations: Vec<Obligation>,
+) -> Result<Vec<EncodedObligation<'st>>> {
+    obligations
+        .into_iter()
+        .map(|source| {
+            Ok(EncodedObligation {
+                formula: source.formula.smt(cx.smt_st())?.as_bool()?,
+                source,
+            })
+        })
+        .collect()
 }
 
 /// Builds a tautology that forces SMT declaration of all method parameters.
@@ -165,7 +336,7 @@ fn method_obligations(method: &Method, encoded: &EncodedMethod) -> Result<Vec<Ob
         // Compute checks before replacing `result`. The returned expression is
         // evaluated by the return command, whose own checks are already in the
         // IVL body; traversing it again here would duplicate those checks.
-        let checks: Vec<_> = check_obligations(expr)
+        let checks: Vec<_> = well_definedness::proof_obligations(expr)
             .into_iter()
             .map(|mut obligation| {
                 if let Some(return_expr) = &encoded.return_expr {
@@ -204,7 +375,7 @@ fn method_obligations(method: &Method, encoded: &EncodedMethod) -> Result<Vec<Ob
     let mut require_checks = Vec::new();
     for specification in &method.specifications {
         if let Specification::Requires { expr, .. } = specification {
-            require_checks.extend(check_obligations(expr));
+            require_checks.extend(well_definedness::proof_obligations(expr));
         }
     }
 
@@ -224,23 +395,6 @@ fn method_obligations(method: &Method, encoded: &EncodedMethod) -> Result<Vec<Ob
 
     require_checks.extend(obligations);
     Ok(require_checks)
-}
-
-/// Converts generated expression-safety assertions into labelled obligations.
-///
-/// The conversion deliberately does not sequence the assertions through
-/// [`wp_obligations`]: each partial operation remains independently reportable,
-/// while guards already present in its formula preserve conditional evaluation.
-fn check_obligations(expr: &Expr) -> Vec<Obligation> {
-    well_definedness::checks(expr)
-        .into_iter()
-        .map(|check| {
-            let IVLCmdKind::Assert { condition, message } = check.kind else {
-                unreachable!("well-definedness checks must be IVL assertions");
-            };
-            Obligation::new(condition, check.span, message)
-        })
-        .collect()
 }
 
 /// Finds the expression returned by the final command of a method body.
@@ -335,7 +489,7 @@ fn cases_to_ivl(cases: &[Case]) -> Result<IVLCmd> {
 
 /// Prepend the checks required to evaluate `expr` to `command`.
 pub(crate) fn prepend_checks(expr: &Expr, command: IVLCmd) -> IVLCmd {
-    let mut commands = well_definedness::checks(expr);
+    let mut commands = well_definedness::assertion_commands(expr);
     commands.push(command);
     IVLCmd::seqs(&commands)
 }

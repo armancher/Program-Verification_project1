@@ -1,16 +1,16 @@
 # Implementation documentation
 
-This directory documents the design and implementation of the slang verifier.
+Rustdoc is the canonical implementation documentation for this verifier. Each
+feature has a module-level overview explaining its complete encoding, while
+types and functions document their local responsibilities next to the code.
 
-- [Core Feature A](core-a.md): proposed semantics and implementation plan for
-  loop-free methods.
-- [Core Feature B handoff](core-b-handoff.md): current shared interfaces and
-  coordination notes for starting the loop implementation.
-- `architecture.md`: shared architecture documentation, to be added once the
-  common design has been reviewed by both contributors.
+The crate-level documentation in `src/lib.rs` describes Core Feature A and the
+shared verification pipeline. The `domains` module documents Extension Feature
+5. Other feature modules should follow the same structure instead of creating
+separate, duplicated design documents.
 
-The generated rustdoc documentation complements these files by documenting
-individual Rust modules, types, and functions. Generate it with:
+Generate the complete documentation, including private implementation modules,
+with:
 
 ```text
 cargo doc --no-deps --document-private-items
