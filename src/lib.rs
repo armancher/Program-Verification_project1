@@ -1,12 +1,15 @@
 mod domains;
 pub mod ivl;
 mod ivl_ext;
+mod loops;
 pub mod obligation;
 mod substitution;
 mod well_definedness;
 
 #[cfg(test)]
 mod translation_tests;
+#[cfg(test)]
+mod loop_tests;
 
 use ivl::{IVLCmd, IVLCmdKind};
 use obligation::Obligation;
@@ -324,7 +327,7 @@ fn final_return_expr(cmd: &Cmd) -> Option<&Expr> {
 /// retain the span of the partial expression that caused them.
 ///
 /// Returns an error for command kinds that are not supported yet.
-fn cmd_to_ivlcmd(cmd: &Cmd) -> Result<IVLCmd> {
+pub (crate) fn cmd_to_ivlcmd(cmd: &Cmd) -> Result<IVLCmd> {
     match &cmd.kind {
         CmdKind::Assert { condition, message } => Ok(prepend_checks(
             condition,
@@ -351,6 +354,7 @@ fn cmd_to_ivlcmd(cmd: &Cmd) -> Result<IVLCmd> {
             Ok(first.seq(&second).with_span(cmd.span))
         }
         CmdKind::Match { body } => Ok(cases_to_ivl(&body.cases)?.with_span(cmd.span)),
+        CmdKind:: Loop { invariants,  body ,..} => loops:: loop_to_ivl(invariants, body, cmd.span),
         CmdKind::Return { expr } => match expr {
             Some(expr) => Ok(prepend_checks(expr, IVLCmd::nop().with_span(cmd.span))),
             None => Ok(IVLCmd::nop().with_span(cmd.span)),
@@ -385,7 +389,7 @@ fn cases_to_ivl(cases: &[Case]) -> Result<IVLCmd> {
 }
 
 /// Prepend the checks required to evaluate `expr` to `command`.
-fn prepend_checks(expr: &Expr, command: IVLCmd) -> IVLCmd {
+pub(crate) fn prepend_checks(expr: &Expr, command: IVLCmd) -> IVLCmd {
     let mut commands = well_definedness::assertion_commands(expr);
     commands.push(command);
     IVLCmd::seqs(&commands)
