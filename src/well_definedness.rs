@@ -1,5 +1,6 @@
 use crate::ivl::IVLCmd;
 use crate::obligation::Obligation;
+use crate::substitution;
 use slang::{
     ast::{Expr, ExprKind, Op, Quantifier},
     Span,
@@ -87,9 +88,48 @@ fn collect_checks(expr: &Expr, guard: Option<&Expr>, checks: &mut Vec<Check>) {
                 ..check
             }));
         }
-        ExprKind::FunctionCall { args, .. } => {
+        ExprKind::FunctionCall { args, function, .. } => {
+            let first_argument_check = checks.len();
             for argument in args {
                 collect_checks(argument, guard, checks);
+            }
+
+            // Type checking has already resolved the reference and validated
+            // its arity before verification starts. Keeping the assertion here
+            // prevents a malformed AST from silently dropping parameters via
+            // `zip`.
+            let function = function
+                .get()
+                .expect("type-checked function call must have a resolved target");
+            assert_eq!(
+                function.args.len(),
+                args.len(),
+                "type-checked function call must have the declared arity"
+            );
+
+            let substitutions: Vec<_> = function
+                .args
+                .iter()
+                .zip(args)
+                .map(|(formal, actual)| (formal.name.as_str(), actual))
+                .collect();
+
+            // Argument checks precede the call's preconditions. Including
+            // their formulas in the guard also preserves that dependency when
+            // checks are emitted directly as contract/axiom obligations rather
+            // than as sequential IVL assertions.
+            let mut call_guard = guard.cloned();
+            for argument_check in &checks[first_argument_check..] {
+                call_guard = Some(extend_guard(call_guard.as_ref(), &argument_check.condition));
+            }
+
+            for requirement in function.requires() {
+                let requirement = substitution::substitute_free_idents(requirement, &substitutions);
+                checks.push(Check {
+                    condition: apply_guard(call_guard.as_ref(), &requirement),
+                    span: expr.span,
+                    message: "Function precondition might not hold",
+                });
             }
         }
         _ => {}
