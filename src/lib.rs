@@ -96,8 +96,16 @@
 //! ordered matches, contracts, return handling, and capture avoidance.
 //! End-to-end examples in `tests/core-a-*.slang` cover both successful and
 //! failing verification, including the examples supplied by the assignment.
+//!
+//! ## Extension Feature 6: user-defined functions
+//!
+//! The private `functions` module documents the complete definition and call
+//! pipeline. Run `cargo doc --no-deps --document-private-items --open` to read
+//! it together with the shared simultaneous, capture-avoiding substitution and
+//! expression-safety machinery.
 
 mod domains;
+mod functions;
 pub mod ivl;
 mod ivl_ext;
 mod loops;
@@ -106,9 +114,9 @@ mod substitution;
 mod well_definedness;
 
 #[cfg(test)]
-mod translation_tests;
-#[cfg(test)]
 mod loop_tests;
+#[cfg(test)]
+mod translation_tests;
 
 use ivl::{IVLCmd, IVLCmdKind};
 use obligation::Obligation;
@@ -150,6 +158,12 @@ impl slang_ui::Hook for App {
             solver.declare_fun(&declaration)?;
         }
 
+        // Declare every user-defined function before checking any body. A
+        // declaration introduces only the signature, so recursion and forward
+        // references are available without assuming an unverified contract or
+        // definition.
+        functions::declare_signatures(file, cx.smt_st(), &mut solver)?;
+
         // Domain-axiom safety is proved before any axiom is available, which
         // prevents circular justification. Proven checks are retained as
         // global lemmas; failed or unknown checks are only reported.
@@ -168,6 +182,13 @@ impl slang_ui::Hook for App {
         // prove. They remain in the file-wide scope for every method.
         for axiom in axioms {
             solver.assert(axiom.expr.smt(cx.smt_st())?.as_bool()?)?;
+        }
+
+        // Function facts are published atomically by the feature pipeline:
+        // an invalid function leaves its signature declared but contributes no
+        // safety lemma, definition equation, or postcondition axiom.
+        for function in file.functions() {
+            functions::verify(cx, &mut solver, file, function.as_ref())?;
         }
 
         // iterate all methods
@@ -426,7 +447,7 @@ fn final_return_expr(cmd: &Cmd) -> Option<&Expr> {
 /// retain the span of the partial expression that caused them.
 ///
 /// Returns an error for command kinds that are not supported yet.
-pub (crate) fn cmd_to_ivlcmd(cmd: &Cmd) -> Result<IVLCmd> {
+pub(crate) fn cmd_to_ivlcmd(cmd: &Cmd) -> Result<IVLCmd> {
     match &cmd.kind {
         CmdKind::Assert { condition, message } => Ok(prepend_checks(
             condition,
@@ -453,7 +474,9 @@ pub (crate) fn cmd_to_ivlcmd(cmd: &Cmd) -> Result<IVLCmd> {
             Ok(first.seq(&second).with_span(cmd.span))
         }
         CmdKind::Match { body } => Ok(cases_to_ivl(&body.cases)?.with_span(cmd.span)),
-        CmdKind:: Loop { invariants,  body ,..} => loops:: loop_to_ivl(invariants, body, cmd.span),
+        CmdKind::Loop {
+            invariants, body, ..
+        } => loops::loop_to_ivl(invariants, body, cmd.span),
         CmdKind::Return { expr } => match expr {
             Some(expr) => Ok(prepend_checks(expr, IVLCmd::nop().with_span(cmd.span))),
             None => Ok(IVLCmd::nop().with_span(cmd.span)),
