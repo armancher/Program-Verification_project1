@@ -1,3 +1,102 @@
+//! # Slang verifier
+//!
+//! This crate implements a source-labelled verification pipeline for slang
+//! programs. Parsing and type checking are provided by `slang`; this crate
+//! lowers the checked AST to an intermediate verification language (IVL),
+//! propagates proof obligations backwards, converts them to SMT, and reports
+//! failed obligations at their source locations.
+//!
+//! ## Core Feature A: loop-free methods
+//!
+//! Core Feature A provides the shared foundation for verifying a method whose
+//! body contains declarations, assignments, sequences, `assume`, `assert`,
+//! ordered `match` commands, contracts, and an optional final `return`.
+//!
+//! The verification pipeline is:
+//!
+//! ```text
+//! checked slang AST
+//!     -> source-spanned IVL commands
+//!     -> labelled proof obligations
+//!     -> SMT formulas
+//!     -> independent solver checks and diagnostics
+//! ```
+//!
+//! ### AST and IVL encoding
+//!
+//! Initialized declarations and assignments become IVL assignments;
+//! uninitialized declarations become `Havoc`. Sequences retain source order.
+//! An ordered `match` is encoded as nested nondeterministic choices: a guard is
+//! considered only after all earlier guards were false, and execution falls
+//! through when no guard is enabled.
+//!
+//! A final return expression is retained in `EncodedMethod` rather than in a
+//! dedicated IVL command. It is substituted capture-avoidantly for `result`
+//! in each postcondition. This representation relies on the Core A restriction
+//! that a value-returning method ends with its return command.
+//!
+//! ### Proof obligations
+//!
+//! Every property is represented by an [`Obligation`] containing its formula,
+//! source span, and failure message. Obligations remain slang expressions
+//! until `encode_obligations` converts them to SMT. Keeping a list of
+//! obligations preserves separate diagnostics for assertions, expression
+//! safety, postconditions, and loop invariants.
+//!
+//! `wp_obligations` propagates an arbitrary continuation backwards through
+//! IVL. In particular:
+//!
+//! - `Assume F` changes each downstream property `G` into `F ==> G`;
+//! - `Assert F` creates an obligation for `F` and also guards downstream
+//!   properties with `F`, preventing cascading diagnostics;
+//! - assignments use capture-avoiding substitution of free occurrences;
+//! - havoc universally quantifies the affected variable;
+//! - sequences are processed backwards and nondeterministic choices preserve
+//!   obligations from every branch.
+//!
+//! ### Contracts
+//!
+//! Preconditions restrict body and postcondition obligations rather than being
+//! asserted globally in the solver. Their well-definedness properties are
+//! checked independently and, once established, are available when proving
+//! subsequent obligations. Every postcondition and each of its safety checks
+//! remains a distinct exit obligation; one failed `ensures` therefore does not
+//! suppress diagnostics for another.
+//!
+//! Method parameters are made visible to SMT once per method using a
+//! tautological declaration anchor. This works around the dependency's failure
+//! to collect free constants occurring only inside a generated quantifier and
+//! does not constrain parameter values.
+//!
+//! ### Expression safety
+//!
+//! Before an expression is evaluated, `well_definedness` generates checks
+//! for division and remainder by zero. Executable expressions receive IVL
+//! assertions, while contracts and axioms receive direct proof obligations.
+//! For quantified expressions the implementation conservatively requires the
+//! body to be well-defined for every bound value. This is sound but may be
+//! incomplete for existential formulas, which is permitted by the project
+//! requirements.
+//!
+//! ### Source locations and diagnostics
+//!
+//! Locations flow from the slang AST to IVL commands and then to obligations.
+//! `verify_obligations` checks the negation of every property in its own
+//! solver scope: `unsat` proves it, `sat` reports its stored error, and
+//! `unknown` produces a warning. Independent scopes prevent one obligation
+//! from becoming an assumption for an unrelated one.
+//!
+//! ### Scope and tests
+//!
+//! Core Feature A deliberately excludes method calls, recursion, early
+//! returns, and user-defined functions. Loop verification and domain support
+//! are layered on the same shared obligation engine.
+//!
+//! Unit tests in `translation_tests` exercise every IVL propagation rule,
+//! ordered matches, contracts, return handling, and capture avoidance.
+//! End-to-end examples in `tests/core-a-*.slang` cover both successful and
+//! failing verification, including the examples supplied by the assignment.
+
 mod domains;
 pub mod ivl;
 mod ivl_ext;
