@@ -47,7 +47,7 @@ fn loop_cases_to_ivl(cases: &[Case], invariants: &[Expr], branch: usize) -> Resu
 
     let preserved = invariant_asserts(
         invariants,
-        &format!("Invariant might not be preserved (branch {branch})"),
+        &format!("Invariant might not be preserved (branch {branch}: `{}`)",first.condition),
     );
 
     let enabled = IVLCmd::assume(&first.condition)
