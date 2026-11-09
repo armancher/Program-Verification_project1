@@ -1,4 +1,3 @@
-
 use slang::{
     ast::{Case, Cases, Cmd, CmdKind, Expr, Name, Type},
     Span,
@@ -8,9 +7,13 @@ use slang_ui::prelude::*;
 use crate::ivl::IVLCmd;
 use crate::{cmd_to_ivlcmd, prepend_checks};
 
-
 /// Called from `cmd_to_ivlcmd` for [`CmdKind::Loop`].
-pub(crate) fn loop_to_ivl(invariants: &[Expr],variant: Option<&Expr>, body: &Cases, span: Span) -> Result<IVLCmd> {
+pub(crate) fn loop_to_ivl(
+    invariants: &[Expr],
+    variant: Option<&Expr>,
+    body: &Cases,
+    span: Span,
+) -> Result<IVLCmd> {
     let entry = invariant_asserts(invariants, "Invariant might not hold on entry");
 
     let havocs = IVLCmd::seqs(
@@ -20,7 +23,6 @@ pub(crate) fn loop_to_ivl(invariants: &[Expr],variant: Option<&Expr>, body: &Cas
             .collect::<Vec<_>>(),
     );
 
-  
     let assumptions = IVLCmd::seqs(
         &invariants
             .iter()
@@ -39,7 +41,13 @@ pub(crate) fn loop_to_ivl(invariants: &[Expr],variant: Option<&Expr>, body: &Cas
 /// Mirrors `cases_to_ivl` for matches, with two additions: each enabled branch
 /// re-establishes the invariant and then stops, and the leaf reached when no
 /// guard is enabled is the loop exit.
-fn loop_cases_to_ivl(cases: &[Case], invariants: &[Expr],variant: Option<&Expr>,snapshot: &Name, branch: usize) -> Result<IVLCmd> {
+fn loop_cases_to_ivl(
+    cases: &[Case],
+    invariants: &[Expr],
+    variant: Option<&Expr>,
+    snapshot: &Name,
+    branch: usize,
+) -> Result<IVLCmd> {
     let Some((first, remaining)) = cases.split_first() else {
         // No case is enabled: the loop terminates and execution continues
         // after it. Unlike a body branch, this path is NOT cut off.
@@ -48,7 +56,10 @@ fn loop_cases_to_ivl(cases: &[Case], invariants: &[Expr],variant: Option<&Expr>,
 
     let preserved = invariant_asserts(
         invariants,
-        &format!("Invariant might not be preserved (branch {branch}: `{}`)",first.condition),
+        &format!(
+            "Invariant might not be preserved (branch {branch}: `{}`)",
+            first.condition
+        ),
     );
 
     let (bounded, snapshot_assignment, decreased) = match variant {
@@ -59,16 +70,25 @@ fn loop_cases_to_ivl(cases: &[Case], invariants: &[Expr],variant: Option<&Expr>,
                     variant,
                     IVLCmd::assert(
                         &Expr::num(0).le(variant),
-                        &format!("Variant might be negative (branch {branch}: `{}`)", first.condition),
+                        &format!(
+                            "Variant might be negative (branch {branch}: `{}`)",
+                            first.condition
+                        ),
                     )
                     .with_span(variant.span),
                 ),
                 IVLCmd::assign(snapshot, variant).with_span(variant.span),
-                IVLCmd::assert(
-                    &variant.lt(&previous),
-                    &format!("Variant might not decrease (branch {branch}: `{}`)", first.condition),
-                )
-                .with_span(variant.span),
+                prepend_checks(
+                    variant,
+                    IVLCmd::assert(
+                        &variant.lt(&previous),
+                        &format!(
+                            "Variant might not decrease (branch {branch}: `{}`)",
+                            first.condition
+                        ),
+                    )
+                    .with_span(variant.span),
+                ),
             )
         }
         None => (IVLCmd::nop(), IVLCmd::nop(), IVLCmd::nop()),
@@ -80,12 +100,12 @@ fn loop_cases_to_ivl(cases: &[Case], invariants: &[Expr],variant: Option<&Expr>,
         .seq(&snapshot_assignment)
         .seq(&cmd_to_ivlcmd(&first.cmd)?)
         .seq(&preserved)
-         .seq(&decreased)
+        .seq(&decreased)
         // this branch has done its job; the code after the loop is verified
         // on the exit path, not here
         .seq(&IVLCmd::unreachable());
 
-    let remaining = loop_cases_to_ivl(remaining, invariants,variant ,snapshot, branch + 1)?;
+    let remaining = loop_cases_to_ivl(remaining, invariants, variant, snapshot, branch + 1)?;
     let negated_condition = !first.condition.clone();
     let disabled = IVLCmd::assume(&negated_condition)
         .with_span(first.condition.span)
@@ -93,10 +113,7 @@ fn loop_cases_to_ivl(cases: &[Case], invariants: &[Expr],variant: Option<&Expr>,
 
     // Guard safety is checked before the guard is assumed, and only once the
     // preceding guards have been found false.
-    Ok(prepend_checks(
-        &first.condition,
-        enabled.nondet(&disabled),
-    ))
+    Ok(prepend_checks(&first.condition, enabled.nondet(&disabled)))
 }
 
 /// Asserts every invariant separately, each preceded by its safety checks.
@@ -153,6 +170,16 @@ fn collect_assigned(cmd: &Cmd, found: &mut Vec<(Name, Type)>) {
                 collect_assigned(&case.cmd, found);
             }
         }
+
+        
+        CmdKind::For { .. } | CmdKind::MethodCall { .. } => {}
+
+        // These assign nothing.
+        CmdKind::Assert { .. }
+        | CmdKind::Assume { .. }
+        | CmdKind::Return { .. }
+        | CmdKind::Break
+        | CmdKind::Continue => {}
         _ => {}
     }
 }
