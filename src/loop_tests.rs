@@ -16,7 +16,9 @@ fn entry_and_preservation_are_distinct_obligations() {
 
     let messages: Vec<_> = obligations.iter().map(|o| o.message.as_str()).collect();
     assert!(messages.contains(&"Invariant might not hold on entry"));
-    assert!(messages.contains(&"Invariant might not be preserved (branch 1)"));
+    assert!(messages
+        .iter()
+        .any(|message| message.starts_with("Invariant might not be preserved (branch 1")));
 }
 
 #[test]

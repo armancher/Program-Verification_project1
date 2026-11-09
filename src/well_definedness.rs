@@ -53,8 +53,8 @@ fn collect_checks(expr: &Expr, guard: Option<&Expr>, checks: &mut Vec<Check>) {
             collect_checks(right, guard, checks);
 
             let message = match op {
-                Op::Div => Some(format!("Division by zero: `{right}` might be zero")),
-                Op::Mod => Some(format!("Modulo by zero: `{right}` might be zero")),
+                Op::Div => Some("Division by zero might occur".to_owned()),
+                Op::Mod => Some("Modulo by zero might occur".to_owned()),
                 _ => None,
             };
 
