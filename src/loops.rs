@@ -197,17 +197,17 @@ fn push_unique(found: &mut Vec<(Name, Type)>, name: &Name, ty: &Type) {
         found.push((name.clone(), ty.clone()));
     }
 }
-/// Encodes a bounded `for` command by unrolling it.
+
+/// Encodes a `for` command.
 ///
-/// A constant range has a known iteration count, so the body is emitted once
-/// per value with the loop variable bound to it. Nothing is havocked and no
-/// invariant is required: the solver sees the exact sequence of assignments,
-/// which is what lets `for i in 0..10 { acc := acc + i }; assert acc == 45`
-/// verify with no annotation at all.
+/// A constant range is unrolled (Extension 1): the iteration count is known, so
+/// the solver sees the exact sequence of assignments and no invariant is
+/// required. A range mentioning variables cannot be unrolled, so it lowers to
+/// the same havoc-and-invariant encoding as `loop` (Extension 4).
 ///
-/// A range whose bounds are not integer literals is rejected here; that is
-/// Extension 4, which must fall back to an invariant-based encoding because
-/// the iteration count is unknown.
+/// Both paths are kept because they verify different programs. Unrolling proves
+/// `for i in 0..10 { acc := acc + i }; assert acc == 45` with no annotation at
+/// all, which the invariant encoding cannot do.
 pub(crate) fn for_to_ivl(
     name: &Name,
     range: &Range,
@@ -217,18 +217,31 @@ pub(crate) fn for_to_ivl(
 ) -> Result<IVLCmd> {
     let Range::FromTo(start, end) = range;
 
-    let (ExprKind::Num(start_value), ExprKind::Num(end_value)) = (&start.kind, &end.kind) else {
-        bail!("not yet implemented: `for` over a range whose bounds are not integer literals");
-    };
+    match (&start.kind, &end.kind) {
+        (ExprKind::Num(first), ExprKind::Num(limit)) => {
+            unroll(name, *first, *limit, invariants, body, span)
+        }
+        _ => for_with_invariants(name, start, end, invariants, body, span),
+    }
+}
 
+/// Emits the body once per value of a constant range.
+fn unroll(
+    name: &Name,
+    first: i64,
+    limit: i64,
+    invariants: &[Expr],
+    body: &Block,
+    span: Span,
+) -> Result<IVLCmd> {
     // The range is half-open: `0..10` runs for 0 through 9.
-    let iterations = end_value.saturating_sub(*start_value).max(0);
+    let iterations = limit.saturating_sub(first).max(0);
     if iterations > MAX_UNROLL {
         bail!("`for` range of {iterations} iterations exceeds the unrolling limit of {MAX_UNROLL}");
     }
 
     let mut commands = Vec::new();
-    for value in *start_value..*end_value {
+    for value in first..limit {
         // Binding the loop variable as an ordinary assignment is what makes
         // unrolling free: weakest-precondition propagation substitutes it
         // backwards, so each copy of the body sees its own concrete value.
@@ -243,6 +256,85 @@ pub(crate) fn for_to_ivl(
     }
 
     Ok(IVLCmd::seqs(&commands).with_span(span))
+}
+
+/// Lowers a `for` whose bounds are not literals to the `loop` encoding.
+fn for_with_invariants(
+    name: &Name,
+    start: &Expr,
+    end: &Expr,
+    invariants: &[Expr],
+    body: &Block,
+    span: Span,
+) -> Result<IVLCmd> {
+    let index = Expr::ident(name.as_str(), &Type::Int);
+
+    // A `for` evaluates its range once. Snapshotting both bounds preserves
+    // that, and it is also what keeps them out of the havoc: the body never
+    // assigns to a snapshot, so the bound stays fixed even if the body assigns
+    // to a variable the range mentions.
+    let first_name = Name::ident(format!("@pv_for_first_{}", span.start()));
+    let limit_name = Name::ident(format!("@pv_for_limit_{}", span.start()));
+    let first = Expr::ident(first_name.as_str(), &Type::Int);
+    let limit = Expr::ident(limit_name.as_str(), &Type::Int);
+
+    let setup = IVLCmd::seqs(&[
+        prepend_checks(
+            start,
+            IVLCmd::assign(&first_name, start).with_span(start.span),
+        ),
+        prepend_checks(end, IVLCmd::assign(&limit_name, end).with_span(end.span)),
+        IVLCmd::assign(name, &first).with_span(name.span),
+    ]);
+
+    // Holds for every `for` loop, so the programmer never writes it. Without
+    // it, nothing about the index survives the havoc. The `i == first`
+    // disjunct covers an empty range, where the body never runs.
+    let bounds = first
+        .le(&index)
+        .and(&index.le(&limit).or(&index.eq(&first)))
+        .with_span(span);
+
+    let mut all = vec![bounds];
+    all.extend(invariants.iter().cloned());
+
+    let entry = invariant_asserts(&all, "Invariant might not hold on entry");
+
+    // The index is assigned by the generated step, not by the body, so it must
+    // be added to the havoc set explicitly.
+    let mut modified = Vec::new();
+    push_unique(&mut modified, name, &Type::Int);
+    collect_assigned(&body.cmd, &mut modified);
+    let havocs = IVLCmd::seqs(
+        &modified
+            .iter()
+            .map(|(n, t)| IVLCmd::havoc(n, t))
+            .collect::<Vec<_>>(),
+    );
+
+    let assumptions = IVLCmd::seqs(
+        &all.iter()
+            .map(|i| IVLCmd::assume(i).with_span(i.span))
+            .collect::<Vec<_>>(),
+    );
+
+    let guard = index.lt(&limit);
+    let step = IVLCmd::assign(name, &index.add(&Expr::num(1))).with_span(name.span);
+    let preserved = invariant_asserts(&all, "Invariant might not be preserved");
+
+    let enabled = IVLCmd::assume(&guard)
+        .with_span(span)
+        .seq(&cmd_to_ivlcmd(&body.cmd)?)
+        .seq(&step)
+        .seq(&preserved)
+        .seq(&IVLCmd::unreachable());
+
+    let disabled = IVLCmd::assume(&!guard.clone()).with_span(span);
+
+    Ok(
+        IVLCmd::seqs(&[setup, entry, havocs, assumptions, enabled.nondet(&disabled)])
+            .with_span(span),
+    )
 }
 
 /// Unrolling is linear in the iteration count, so a very large constant range
