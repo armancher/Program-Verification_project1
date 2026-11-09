@@ -484,6 +484,13 @@ pub(crate) fn cmd_to_ivlcmd(cmd: &Cmd) -> Result<IVLCmd> {
             Some(expr) => Ok(prepend_checks(expr, IVLCmd::nop().with_span(cmd.span))),
             None => Ok(IVLCmd::nop().with_span(cmd.span)),
         },
+        CmdKind::For {
+            name,
+            range,
+            invariants,
+            body,
+            ..
+        } => loops::for_to_ivl(name, range, invariants, body, cmd.span),
         c => bail!("not yet implemented: cmd_to_ivlcmd {c:?}"),
     }
 }

@@ -1,5 +1,5 @@
 use slang::{
-    ast::{Case, Cases, Cmd, CmdKind, Expr, Name, Type},
+    ast::{Block, Case, Cases, Cmd, CmdKind, Expr, ExprKind, Name, Range, Type},
     Span,
 };
 use slang_ui::prelude::*;
@@ -171,8 +171,13 @@ fn collect_assigned(cmd: &Cmd, found: &mut Vec<(Name, Type)>) {
             }
         }
 
-        
-        CmdKind::For { .. } | CmdKind::MethodCall { .. } => {}
+        CmdKind::For { name, body, .. } => {
+            // The loop variable is assigned once per unrolled iteration.
+            push_unique(found, name, &Type::Int);
+            collect_assigned(&body.cmd, found);
+        }
+
+        CmdKind::MethodCall { .. } => {}
 
         // These assign nothing.
         CmdKind::Assert { .. }
@@ -192,3 +197,55 @@ fn push_unique(found: &mut Vec<(Name, Type)>, name: &Name, ty: &Type) {
         found.push((name.clone(), ty.clone()));
     }
 }
+/// Encodes a bounded `for` command by unrolling it.
+///
+/// A constant range has a known iteration count, so the body is emitted once
+/// per value with the loop variable bound to it. Nothing is havocked and no
+/// invariant is required: the solver sees the exact sequence of assignments,
+/// which is what lets `for i in 0..10 { acc := acc + i }; assert acc == 45`
+/// verify with no annotation at all.
+///
+/// A range whose bounds are not integer literals is rejected here; that is
+/// Extension 4, which must fall back to an invariant-based encoding because
+/// the iteration count is unknown.
+pub(crate) fn for_to_ivl(
+    name: &Name,
+    range: &Range,
+    invariants: &[Expr],
+    body: &Block,
+    span: Span,
+) -> Result<IVLCmd> {
+    let Range::FromTo(start, end) = range;
+
+    let (ExprKind::Num(start_value), ExprKind::Num(end_value)) = (&start.kind, &end.kind) else {
+        bail!("not yet implemented: `for` over a range whose bounds are not integer literals");
+    };
+
+    // The range is half-open: `0..10` runs for 0 through 9.
+    let iterations = end_value.saturating_sub(*start_value).max(0);
+    if iterations > MAX_UNROLL {
+        bail!("`for` range of {iterations} iterations exceeds the unrolling limit of {MAX_UNROLL}");
+    }
+
+    let mut commands = Vec::new();
+    for value in *start_value..*end_value {
+        // Binding the loop variable as an ordinary assignment is what makes
+        // unrolling free: weakest-precondition propagation substitutes it
+        // backwards, so each copy of the body sees its own concrete value.
+        commands.push(IVLCmd::assign(name, &Expr::num(value)).with_span(name.span));
+
+        commands.push(invariant_asserts(
+            invariants,
+            &format!("Invariant might not hold (iteration {value})"),
+        ));
+
+        commands.push(cmd_to_ivlcmd(&body.cmd)?);
+    }
+
+    Ok(IVLCmd::seqs(&commands).with_span(span))
+}
+
+/// Unrolling is linear in the iteration count, so a very large constant range
+/// would produce an unusable verification condition. The limit is arbitrary
+/// but large enough for any example in the assignment.
+const MAX_UNROLL: i64 = 1024;
