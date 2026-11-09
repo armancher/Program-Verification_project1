@@ -109,6 +109,7 @@ mod functions;
 pub mod ivl;
 mod ivl_ext;
 mod loops;
+mod methods;
 pub mod obligation;
 mod substitution;
 mod well_definedness;
@@ -484,6 +485,9 @@ pub(crate) fn cmd_to_ivlcmd(cmd: &Cmd) -> Result<IVLCmd> {
             Some(expr) => Ok(prepend_checks(expr, IVLCmd::nop().with_span(cmd.span))),
             None => Ok(IVLCmd::nop().with_span(cmd.span)),
         },
+        CmdKind::MethodCall {
+            name, args, method, ..
+        } => methods::call_to_ivl(name.as_ref(), args, method, cmd.span),
         CmdKind::For {
             name,
             range,

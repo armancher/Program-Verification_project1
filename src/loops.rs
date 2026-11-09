@@ -177,7 +177,13 @@ fn collect_assigned(cmd: &Cmd, found: &mut Vec<(Name, Type)>) {
             collect_assigned(&body.cmd, found);
         }
 
-        CmdKind::MethodCall { .. } => {}
+        CmdKind::MethodCall { name, method, .. } => {
+            if let (Some(name), Some(callee)) = (name, method.get()) {
+                if let Some(ty) = &callee.return_ty {
+                    push_unique(found, name, ty);
+                }
+            }
+        }
 
         // These assign nothing.
         CmdKind::Assert { .. }
