@@ -475,8 +475,8 @@ pub(crate) fn cmd_to_ivlcmd(cmd: &Cmd) -> Result<IVLCmd> {
         }
         CmdKind::Match { body } => Ok(cases_to_ivl(&body.cases)?.with_span(cmd.span)),
         CmdKind::Loop {
-            invariants, body, ..
-        } => loops::loop_to_ivl(invariants, body, cmd.span),
+            invariants,variant, body, ..
+        } => loops::loop_to_ivl(invariants,variant.as_ref(), body, cmd.span),
         CmdKind::Return { expr } => match expr {
             Some(expr) => Ok(prepend_checks(expr, IVLCmd::nop().with_span(cmd.span))),
             None => Ok(IVLCmd::nop().with_span(cmd.span)),
