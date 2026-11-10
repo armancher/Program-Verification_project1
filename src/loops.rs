@@ -1,3 +1,19 @@
+//! # Extension Feature 11: break and continue
+//!
+//! Loop bodies are translated with explicit continuations. Normal completion
+//! and continue establish the invariant and decrease the variant, then end in
+//! `assume false`: one arbitrary iteration suffices for the inductive check.
+//! Break establishes the exit invariant with `broke = true` and leaves its path
+//! open. The commands following the loop are appended once to the entire loop,
+//! so a break retains its guard and assignments without executing the body
+//! suffix. There is no independent, potentially unreachable break-exit branch.
+//!
+//! Each loop owns a fresh internal boolean for the contextual `broke`
+//! expression. It is false at entry and true only on actual break paths.
+//! Nested loops resolve their own interruptions. For encoders deliberately
+//! translate bodies without an enclosing loop context: Extension 11 supports
+//! interruptions in `loop`, not `for`.
+
 use slang::{
     ast::{Block, Case, Cases, Cmd, CmdKind, Expr, ExprKind, Name, Range, Type},
     Span,
@@ -5,7 +21,54 @@ use slang::{
 use slang_ui::prelude::*;
 
 use crate::ivl::IVLCmd;
-use crate::{cmd_to_ivlcmd, prepend_checks};
+use crate::{cmd_to_ivlcmd, cmd_to_ivlcmd_with_continuation, prepend_checks};
+
+/// Destinations belonging to the nearest enclosing loop, never a global flag.
+pub(crate) struct LoopContext {
+    /// Internal boolean replacing Broke expressions in this loop only.
+    pub(crate) broke: Name,
+    /// Shared normal/continue tail: invariant, variant, then assume false.
+    pub(crate) iteration_end: IVLCmd,
+    /// Sets broke, checks exit invariants, and leaves the break path open.
+    pub(crate) break_target: IVLCmd,
+}
+
+/// Lowers contextual `broke` leaves before expression-safety checks and SMT.
+///
+/// The internal name contains `@`, which source identifiers cannot contain,
+/// and the enclosing loop's source offset distinguishes nested loops. There
+/// are no binders for the special Broke AST node. All source spans and types
+/// are preserved, including the location of each replaced leaf.
+pub(crate) fn replace_broke(expr: &Expr, name: &Name) -> Expr {
+    let visit = |expr: &Expr| replace_broke(expr, name);
+    let mut lowered = expr.clone();
+    lowered.kind = match &expr.kind {
+        ExprKind::Broke => return Expr::ident(name.as_str(), &Type::Bool).with_span(expr.span),
+        ExprKind::Prefix(op, inner) => ExprKind::Prefix(*op, Box::new(visit(inner))),
+        ExprKind::Infix(left, op, right) => {
+            ExprKind::Infix(Box::new(visit(left)), *op, Box::new(visit(right)))
+        }
+        ExprKind::Ite(condition, yes, no) => ExprKind::Ite(
+            Box::new(visit(condition)),
+            Box::new(visit(yes)),
+            Box::new(visit(no)),
+        ),
+        ExprKind::Quantifier(quantifier, variables, body) => {
+            ExprKind::Quantifier(*quantifier, variables.clone(), Box::new(visit(body)))
+        }
+        ExprKind::FunctionCall {
+            fun_name,
+            args,
+            function,
+        } => ExprKind::FunctionCall {
+            fun_name: fun_name.clone(),
+            args: args.iter().map(visit).collect(),
+            function: function.clone(),
+        },
+        _ => return lowered,
+    };
+    lowered
+}
 
 /// Called from `cmd_to_ivlcmd` for [`CmdKind::Loop`].
 pub(crate) fn loop_to_ivl(
@@ -14,7 +77,14 @@ pub(crate) fn loop_to_ivl(
     body: &Cases,
     span: Span,
 ) -> Result<IVLCmd> {
-    let entry = invariant_asserts(invariants, "Invariant might not hold on entry");
+    let broke = Name::ident(format!("@pv_broke_{}", span.start()));
+    let invariants: Vec<_> = invariants
+        .iter()
+        .map(|expr| replace_broke(expr, &broke))
+        .collect();
+    let variant = variant.map(|expr| replace_broke(expr, &broke));
+    let initialize = IVLCmd::assign(&broke, &Expr::bool(false)).with_span(span);
+    let entry = invariant_asserts(&invariants, "Invariant might not hold on entry");
 
     let havocs = IVLCmd::seqs(
         &modified_variables(body)
@@ -31,21 +101,30 @@ pub(crate) fn loop_to_ivl(
     );
     let snapshot = Name::ident(format!("@pv_variant_{}", span.start()));
 
-    let cases = loop_cases_to_ivl(&body.cases, invariants, variant, &snapshot, 1)?;
+    let cases = loop_cases_to_ivl(
+        &body.cases,
+        &invariants,
+        variant.as_ref(),
+        &snapshot,
+        &broke,
+        1,
+    )?;
 
-    Ok(IVLCmd::seqs(&[entry, havocs, assumptions, cases]).with_span(span))
+    Ok(IVLCmd::seqs(&[initialize, entry, havocs, assumptions, cases]).with_span(span))
 }
 
 /// Encodes the ordered cases of a loop body.
 ///
-/// Mirrors `cases_to_ivl` for matches, with two additions: each enabled branch
-/// re-establishes the invariant and then stops, and the leaf reached when no
-/// guard is enabled is the loop exit.
+/// Mirrors `cases_to_ivl` for matches. Normal completion and continue
+/// re-establish the invariant and then stop; break checks the exit invariant
+/// and stays open. The leaf reached when no guard is enabled is the normal
+/// loop exit.
 fn loop_cases_to_ivl(
     cases: &[Case],
     invariants: &[Expr],
     variant: Option<&Expr>,
     snapshot: &Name,
+    broke: &Name,
     branch: usize,
 ) -> Result<IVLCmd> {
     let Some((first, remaining)) = cases.split_first() else {
@@ -94,26 +173,39 @@ fn loop_cases_to_ivl(
         None => (IVLCmd::nop(), IVLCmd::nop(), IVLCmd::nop()),
     };
 
-    let enabled = IVLCmd::assume(&first.condition)
+    let iteration_end = preserved.seq(&decreased).seq(&IVLCmd::unreachable());
+    let break_target = IVLCmd::assign(broke, &Expr::bool(true))
+        .with_span(first.cmd.span)
+        .seq(&invariant_asserts(
+            invariants,
+            &format!(
+                "Invariant might not hold on break (branch {branch}: `{}`)",
+                first.condition
+            ),
+        ));
+    let context = LoopContext {
+        broke: broke.clone(),
+        iteration_end,
+        break_target,
+    };
+    let condition = replace_broke(&first.condition, broke);
+    let command =
+        cmd_to_ivlcmd_with_continuation(&first.cmd, &context.iteration_end, Some(&context))?;
+    let enabled = IVLCmd::assume(&condition)
         .with_span(first.condition.span)
         .seq(&bounded)
         .seq(&snapshot_assignment)
-        .seq(&cmd_to_ivlcmd(&first.cmd)?)
-        .seq(&preserved)
-        .seq(&decreased)
-        // this branch has done its job; the code after the loop is verified
-        // on the exit path, not here
-        .seq(&IVLCmd::unreachable());
+        .seq(&command);
 
-    let remaining = loop_cases_to_ivl(remaining, invariants, variant, snapshot, branch + 1)?;
-    let negated_condition = !first.condition.clone();
+    let remaining = loop_cases_to_ivl(remaining, invariants, variant, snapshot, broke, branch + 1)?;
+    let negated_condition = !condition.clone();
     let disabled = IVLCmd::assume(&negated_condition)
         .with_span(first.condition.span)
         .seq(&remaining);
 
     // Guard safety is checked before the guard is assumed, and only once the
     // preceding guards have been found false.
-    Ok(prepend_checks(&first.condition, enabled.nondet(&disabled)))
+    Ok(prepend_checks(&condition, enabled.nondet(&disabled)))
 }
 
 /// Asserts every invariant separately, each preceded by its safety checks.

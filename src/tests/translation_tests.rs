@@ -1,4 +1,4 @@
-use super::*;
+use crate::*;
 use slang::{
     ast::{Cmd, Expr, Name, Type},
     Span,

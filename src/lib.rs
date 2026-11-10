@@ -92,7 +92,7 @@
 //! returns, and user-defined functions. Loop verification and domain support
 //! are layered on the same shared obligation engine.
 //!
-//! Unit tests in `translation_tests` exercise every IVL propagation rule,
+//! Unit tests in `src/tests/` exercise every IVL propagation rule,
 //! ordered matches, contracts, return handling, and capture avoidance.
 //! End-to-end examples in `tests/core-a-*.slang` cover both successful and
 //! failing verification, including the examples supplied by the assignment.
@@ -103,6 +103,16 @@
 //! pipeline. Run `cargo doc --no-deps --document-private-items --open` to read
 //! it together with the shared simultaneous, capture-avoiding substitution and
 //! expression-safety machinery.
+//!
+//! ## Extension Feature 11: break and continue in loops
+//!
+//! The private `loops` module documents loop exits and the scoped lowering of
+//! `broke`. Body translation uses continuations: break discards the body suffix
+//! and reaches the code after the loop, while continue discards the suffix and
+//! checks invariant preservation and variant decrease. Interruptions in `for`
+//! bodies remain unsupported. Examples and regressions are in
+//! `tests/ext-11-*.slang`; the README example is included with explicit
+//! invariants and a final return required by Core A.
 
 mod domains;
 mod functions;
@@ -115,9 +125,7 @@ mod substitution;
 mod well_definedness;
 
 #[cfg(test)]
-mod loop_tests;
-#[cfg(test)]
-mod translation_tests;
+mod tests;
 
 use ivl::{IVLCmd, IVLCmdKind};
 use obligation::Obligation;
@@ -449,32 +457,78 @@ fn final_return_expr(cmd: &Cmd) -> Option<&Expr> {
 ///
 /// Returns an error for command kinds that are not supported yet.
 pub(crate) fn cmd_to_ivlcmd(cmd: &Cmd) -> Result<IVLCmd> {
-    match &cmd.kind {
-        CmdKind::Assert { condition, message } => Ok(prepend_checks(
-            condition,
-            IVLCmd::assert(condition, message).with_span(cmd.span),
-        )),
-        CmdKind::Assume { condition } => Ok(prepend_checks(
-            condition,
-            IVLCmd::assume(condition).with_span(cmd.span),
-        )),
-        CmdKind::Assignment { name, expr } => Ok(prepend_checks(
-            expr,
-            IVLCmd::assign(name, expr).with_span(cmd.span),
-        )),
+    cmd_to_ivlcmd_with_continuation(cmd, &IVLCmd::nop(), None)
+}
+
+/// Translates a command with its normal continuation and nearest loop targets.
+///
+/// Sequences construct the continuation first. Consequently, translation may
+/// visit operationally unreachable commands after a break or continue. The
+/// interruption discards that continuation: its commands and safety checks do
+/// not occur in the final IVL or SMT. Translation errors (such as unsupported
+/// commands) can still be reported while visiting that discarded suffix.
+pub(crate) fn cmd_to_ivlcmd_with_continuation(
+    cmd: &Cmd,
+    next: &IVLCmd,
+    context: Option<&loops::LoopContext>,
+) -> Result<IVLCmd> {
+    let lower = |expr: &Expr| match context {
+        Some(context) => loops::replace_broke(expr, &context.broke),
+        None => expr.clone(),
+    };
+    let translated = match &cmd.kind {
+        CmdKind::Assert { condition, message } => {
+            let condition = lower(condition);
+            Ok(prepend_checks(
+                &condition,
+                IVLCmd::assert(&condition, message).with_span(cmd.span),
+            ))
+        }
+        CmdKind::Assume { condition } => {
+            let condition = lower(condition);
+            Ok(prepend_checks(
+                &condition,
+                IVLCmd::assume(&condition).with_span(cmd.span),
+            ))
+        }
+        CmdKind::Assignment { name, expr } => {
+            let expr = lower(expr);
+            Ok(prepend_checks(
+                &expr,
+                IVLCmd::assign(name, &expr).with_span(cmd.span),
+            ))
+        }
         CmdKind::VarDefinition { name, ty, expr, .. } => match expr {
-            Some(expr) => Ok(prepend_checks(
-                expr,
-                IVLCmd::assign(name, expr).with_span(cmd.span),
-            )),
+            Some(expr) => {
+                let expr = lower(expr);
+                Ok(prepend_checks(
+                    &expr,
+                    IVLCmd::assign(name, &expr).with_span(cmd.span),
+                ))
+            }
             None => Ok(IVLCmd::havoc(name, ty).with_span(cmd.span)),
         },
         CmdKind::Seq(first, second) => {
-            let first = cmd_to_ivlcmd(first)?;
-            let second = cmd_to_ivlcmd(second)?;
-            Ok(first.seq(&second).with_span(cmd.span))
+            let second = cmd_to_ivlcmd_with_continuation(second, next, context)?;
+            return Ok(
+                cmd_to_ivlcmd_with_continuation(first, &second, context)?.with_span(cmd.span)
+            );
         }
-        CmdKind::Match { body } => Ok(cases_to_ivl(&body.cases)?.with_span(cmd.span)),
+        CmdKind::Match { body } => {
+            return Ok(cases_to_ivl(&body.cases, next, context)?.with_span(cmd.span));
+        }
+        CmdKind::Break => {
+            let context = context.ok_or_else(|| {
+                eyre!("break is supported only inside loop bodies, not for bodies")
+            })?;
+            return Ok(context.break_target.clone());
+        }
+        CmdKind::Continue => {
+            let context = context.ok_or_else(|| {
+                eyre!("continue is supported only inside loop bodies, not for bodies")
+            })?;
+            return Ok(context.iteration_end.clone());
+        }
         CmdKind::Loop {
             invariants,
             variant,
@@ -482,20 +536,41 @@ pub(crate) fn cmd_to_ivlcmd(cmd: &Cmd) -> Result<IVLCmd> {
             ..
         } => loops::loop_to_ivl(invariants, variant.as_ref(), body, cmd.span),
         CmdKind::Return { expr } => match expr {
-            Some(expr) => Ok(prepend_checks(expr, IVLCmd::nop().with_span(cmd.span))),
+            Some(expr) => Ok(prepend_checks(
+                &lower(expr),
+                IVLCmd::nop().with_span(cmd.span),
+            )),
             None => Ok(IVLCmd::nop().with_span(cmd.span)),
         },
         CmdKind::MethodCall {
             name, args, method, ..
-        } => methods::call_to_ivl(name.as_ref(), args, method, cmd.span),
+        } => {
+            let args: Vec<_> = args.iter().map(lower).collect();
+            methods::call_to_ivl(name.as_ref(), &args, method, cmd.span)
+        }
         CmdKind::For {
             name,
             range,
             invariants,
             body,
             ..
-        } => loops::for_to_ivl(name, range, invariants, body, cmd.span),
+        } => {
+            // A for is a loop boundary. Its encoder translates its body via
+            // cmd_to_ivlcmd, with no outer context, so interruptions cannot
+            // accidentally target an enclosing loop. Nested loops create their
+            // own context as usual.
+            loops::for_to_ivl(name, range, invariants, body, cmd.span)
+        }
         c => bail!("not yet implemented: cmd_to_ivlcmd {c:?}"),
+    }?;
+    // The empty continuation must not wrap every existing command in an
+    // extra sequence. Keep source spans and the previous IVL shape intact.
+    if next.span == slang::Span::default()
+        && matches!(&next.kind, IVLCmdKind::Assume { condition } if matches!(condition.kind, ExprKind::Bool(true)))
+    {
+        Ok(translated)
+    } else {
+        Ok(translated.seq(next))
     }
 }
 
@@ -503,25 +578,34 @@ pub(crate) fn cmd_to_ivlcmd(cmd: &Cmd) -> Result<IVLCmd> {
 ///
 /// A guard is evaluated only after all preceding guards were false. If no
 /// guard is enabled, the resulting no-op lets execution continue after the
-/// match.
-fn cases_to_ivl(cases: &[Case]) -> Result<IVLCmd> {
+/// match. Each case receives the normal continuation separately, allowing an
+/// interruption to discard it on just that path.
+fn cases_to_ivl(
+    cases: &[Case],
+    next: &IVLCmd,
+    context: Option<&loops::LoopContext>,
+) -> Result<IVLCmd> {
     let Some((first, remaining)) = cases.split_first() else {
-        return Ok(IVLCmd::nop());
+        return Ok(next.clone());
     };
 
-    let command = cmd_to_ivlcmd(&first.cmd)?;
-    let enabled = IVLCmd::assume(&first.condition)
+    let condition = match context {
+        Some(context) => loops::replace_broke(&first.condition, &context.broke),
+        None => first.condition.clone(),
+    };
+    let command = cmd_to_ivlcmd_with_continuation(&first.cmd, next, context)?;
+    let enabled = IVLCmd::assume(&condition)
         .with_span(first.condition.span)
         .seq(&command);
 
-    let remaining = cases_to_ivl(remaining)?;
-    let negated_condition = !first.condition.clone();
+    let remaining = cases_to_ivl(remaining, next, context)?;
+    let negated_condition = !condition.clone();
     let disabled = IVLCmd::assume(&negated_condition)
         .with_span(first.condition.span)
         .seq(&remaining);
 
     let choice = enabled.nondet(&disabled);
-    Ok(prepend_checks(&first.condition, choice))
+    Ok(prepend_checks(&condition, choice))
 }
 
 /// Prepend the checks required to evaluate `expr` to `command`.
