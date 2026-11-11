@@ -16,6 +16,7 @@
 //!
 //! ```text
 //! checked slang AST
+//!     -> AST with unique local declaration names
 //!     -> source-spanned IVL commands
 //!     -> labelled proof obligations
 //!     -> SMT formulas
@@ -23,6 +24,12 @@
 //! ```
 //!
 //! ### AST and IVL encoding
+//!
+//! Before IVL translation, `scopes::resolve_locals` gives each local
+//! declaration and for index a unique internal name, respecting lexical scope
+//! and quantifier bindings. Method parameters and specifications retain their
+//! names. The retained final return comes from the same resolved body as IVL,
+//! so substituting `result` refers to the correct local declaration.
 //!
 //! Initialized declarations and assignments become IVL assignments;
 //! uninitialized declarations become `Havoc`. Sequences retain source order.
@@ -121,6 +128,7 @@ mod ivl_ext;
 mod loops;
 mod methods;
 pub mod obligation;
+mod scopes;
 mod substitution;
 mod well_definedness;
 
@@ -319,19 +327,22 @@ fn parameter_declaration_anchor(method: &Method) -> Option<Expr> {
 /// expression is cloned with its source span intact and stored outside the
 /// IVL. Later, method postconditions can replace `result` with this expression
 /// before weakest-precondition propagation.
+/// Local declarations are first resolved to unique names. Both IVL and the
+/// retained return expression come from this same resolved body.
 fn encode_method(method: &Method) -> Result<EncodedMethod> {
     let body = method
         .body
         .as_ref()
         .ok_or_else(|| eyre!("method `{}` has no body", method.name))?;
-    let return_expr = final_return_expr(&body.cmd).cloned();
+    let body = scopes::resolve_locals(&body.cmd)?;
+    let return_expr = final_return_expr(&body).cloned();
 
     if method.return_ty.is_some() && return_expr.is_none() {
         bail!("method `{}` must end with a return expression", method.name);
     }
 
     Ok(EncodedMethod {
-        body: cmd_to_ivlcmd(&body.cmd)?,
+        body: cmd_to_ivlcmd(&body)?,
         return_expr,
     })
 }
@@ -456,6 +467,8 @@ fn final_return_expr(cmd: &Cmd) -> Option<&Expr> {
 /// retain the span of the partial expression that caused them.
 ///
 /// Returns an error for command kinds that are not supported yet.
+/// Production method bodies must first pass through [`scopes::resolve_locals`]
+/// so assignments and loop havoc sets distinguish shadowed declarations.
 pub(crate) fn cmd_to_ivlcmd(cmd: &Cmd) -> Result<IVLCmd> {
     cmd_to_ivlcmd_with_continuation(cmd, &IVLCmd::nop(), None)
 }

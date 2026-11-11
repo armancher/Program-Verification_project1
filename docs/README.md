@@ -11,6 +11,12 @@ Extension Feature 11 (break, continue, and contextual `broke`). Other feature
 modules should follow the same structure instead of creating
 separate, duplicated design documents.
 
+The `scopes` module documents the shared lexical naming pass before IVL:
+local declarations and for indices get distinct internal names, scope exit
+restores name visibility, and the retained return is taken from the resolved
+body. Source types and spans are preserved. This is separate from assignment
+substitution and DSA; assignments still update the same resolved declaration.
+
 Generate the complete documentation, including private implementation modules,
 with:
 

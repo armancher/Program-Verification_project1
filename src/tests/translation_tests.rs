@@ -237,7 +237,10 @@ fn final_return_is_found_after_preceding_commands() {
     let encoded = encode(source);
 
     let return_expr = encoded.return_expr.as_ref().unwrap();
-    assert_eq!(return_expr.to_string(), "y");
+    assert_eq!(
+        &source[return_expr.span.start()..return_expr.span.end()],
+        "y"
+    );
 
     let IVLCmdKind::Seq(initialization, return_nop) = &encoded.body.kind else {
         panic!(
@@ -245,7 +248,10 @@ fn final_return_is_found_after_preceding_commands() {
             encoded.body
         );
     };
-    assert!(matches!(initialization.kind, IVLCmdKind::Assignment { .. }));
+    let IVLCmdKind::Assignment { name, .. } = &initialization.kind else {
+        panic!("expected an initialization assignment");
+    };
+    assert_eq!(return_expr.to_string(), name.as_str());
     assert!(matches!(return_nop.kind, IVLCmdKind::Assume { .. }));
 }
 
@@ -304,10 +310,14 @@ fn havoc_quantifies_each_downstream_obligation() {
     let obligations = obligations_for(source);
 
     assert_eq!(obligations.len(), 1);
-    assert_eq!(
-        obligations[0].formula.to_string(),
-        "forall x: Int :: (x > 0)"
-    );
+    let ExprKind::Quantifier(Quantifier::Forall, variables, body) = &obligations[0].formula.kind
+    else {
+        panic!("havoc must universally quantify the local declaration");
+    };
+    assert_eq!(variables.len(), 1);
+    let name = variables[0].name.as_str();
+    assert!(name.starts_with("@pv_local_x_"));
+    assert_eq!(body.to_string(), format!("({name} > 0)"));
 }
 
 #[test]
