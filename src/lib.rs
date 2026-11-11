@@ -162,7 +162,7 @@ impl slang_ui::Hook for App {
             return Ok(());
         }
 
-        // get reference to z3 solver
+        
         let mut solver = cx.solver()?;
 
         // Domain declarations belong to the whole source file and must remain
@@ -207,7 +207,7 @@ impl slang_ui::Hook for App {
         // safety lemma, definition equation, or postcondition axiom.
         functions::verify_all(cx, &mut solver, file)?;
 
-        // iterate all methods
+        
         for m in file.methods() {
             // Core A supports only a return at the end of the method body.
             // Reject unsupported control flow before translating any of this
@@ -234,7 +234,7 @@ impl slang_ui::Hook for App {
                 .map(|anchor| smt_encoding::boolean(&anchor, cx.smt_st()))
                 .transpose()?;
 
-            // open a solver scope for this method
+            
             solver.scope(|solver| {
                 // Keep parameter declarations in the method scope so they are
                 // available while every individual obligation is checked.
@@ -611,6 +611,7 @@ pub(crate) fn cmd_to_ivlcmd_with_continuation(
             name,
             range,
             invariants,
+            variant,
             body,
             ..
         } => {
@@ -618,7 +619,7 @@ pub(crate) fn cmd_to_ivlcmd_with_continuation(
             // cmd_to_ivlcmd, with no outer context, so interruptions cannot
             // accidentally target an enclosing loop. Nested loops create their
             // own context as usual.
-            loops::for_to_ivl(name, range, invariants, body, cmd.span)
+            loops::for_to_ivl(name, range, invariants, variant.as_ref(),body, cmd.span)
         }
         c => bail!("not yet implemented: cmd_to_ivlcmd {c:?}"),
     }?;

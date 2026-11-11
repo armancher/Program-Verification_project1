@@ -1,19 +1,141 @@
-//! # Extension Feature 11: break and continue
+//! # Loops: Core Feature B and Extensions 1, 4, 8 and 11
 //!
-//! Loop bodies are translated with explicit continuations. Normal completion
-//! and continue establish the invariant and decrease the variant, then end in
-//! `assume false`: one arbitrary iteration suffices for the inductive check.
-//! Break establishes the exit invariant with `broke = true` and leaves its path
-//! open. The commands following the loop are appended once to the entire loop,
-//! so a break retains its guard and assignments without executing the body
-//! suffix. There is no independent, potentially unreachable break-exit branch.
+//! Every iterating construct in slang is encoded here. Five features share one
+//! module because they share one idea: a loop cannot be executed, so it is
+//! replaced by checks about a single arbitrary iteration, with the invariant as
+//! the only information crossing the loop boundary.
 //!
-//! Each loop owns a fresh internal boolean for the contextual `broke`
-//! expression. It is false at entry and true only on actual break paths.
-//! Nested loops resolve their own interruptions. For encoders deliberately
-//! translate bodies without an enclosing loop context: Extension 11 supports
-//! interruptions in `loop`, not `for`.
-
+//! | feature | what this module adds |
+//! |---|---|
+//! | Core B | partial correctness of `loop` |
+//! | Extension 8 | termination from a `decreases` measure |
+//! | Extension 1 | bounded `for`, by unrolling |
+//! | Extension 4 | unbounded `for`, via the `loop` encoding |
+//! | Extension 11 | `break` and `continue`, and the `broke` expression |
+//!
+//! ## Core Feature B: the loop encoding
+//!
+//! ```text
+//! assert I;          # the invariant holds on entry
+//! havoc x̄;           # forget everything the body can change
+//! assume I;          # ...but the invariant still holds
+//! { assume c; body; assert I; assume false }   # one iteration restores I
+//! [] { assume !c }                              # or the loop exits
+//! ```
+//!
+//! `havoc x̄` is what makes one check stand for every iteration: afterwards the
+//! modified variables hold arbitrary values satisfying only `I`. Variables the
+//! body never writes are deliberately not havocked, so facts about them survive
+//! the loop and framing is implicit.
+//!
+//! `assume false` ends each body branch. That branch's only job was to
+//! re-establish the invariant; without the cut, verification would continue
+//! into the code after the loop on a path where the loop had not exited.
+//!
+//! Branch selection mirrors `cases_to_ivl` in the crate root, so ordered guards
+//! and guard safety behave identically in loops and matches. Each invariant
+//! clause is asserted separately rather than as one conjunction, so a
+//! diagnostic names the clause that actually failed, and entry, preservation
+//! and break produce different messages at the same span.
+//!
+//! [`modified_variables`] collects the havoc set. It recurses into sequences,
+//! matches, nested loops, `for` loops and method calls; missing any of those
+//! would leave a fact about a variable the body changed, which is unsound.
+//!
+//! ## Extension 8: total correctness
+//!
+//! A `decreases V` clause adds two assertions per branch:
+//!
+//! ```text
+//! assume c;
+//! assert 0 <= V;     # bounded below
+//! v := V;            # snapshot the measure
+//! body;
+//! assert I;
+//! assert V < v;      # strictly decreased
+//! ```
+//!
+//! The bound is not optional. `<` over the integers is not well founded, so a
+//! strictly decreasing measure proves nothing on its own; `0 <= V` makes the
+//! descending chain finite.
+//!
+//! The snapshot is an ordinary IVL assignment, which is what makes it free:
+//! weakest-precondition propagation substitutes the body's assignments into
+//! `V < v` and then substitutes `v` away entirely, so it never reaches the
+//! solver. Both evaluations of the measure go through `prepend_checks`, because
+//! a branch can make it undefined while an opaque term still cancels in linear
+//! arithmetic.
+//!
+//! ## Extension 1: bounded `for`
+//!
+//! A constant range has a known iteration count, so [`unroll`] emits the body
+//! once per value with the index bound by an ordinary assignment. Nothing is
+//! havocked and no invariant is required, which is why
+//! `for i in 0..10 { acc := acc + i }; assert acc == 45` verifies with no
+//! annotation — something the invariant encoding cannot do, and the reason both
+//! paths are kept.
+//!
+//! Invariants are not required but are checked: before each iteration, and once
+//! more after the last one with the index at its exit value. `MAX_UNROLL`
+//! bounds the expansion so a large constant cannot produce an unusable query.
+//!
+//! ## Extension 4: unbounded `for`
+//!
+//! When the bounds mention variables the iteration count is unknown, so
+//! [`for_with_invariants`] lowers to the Core B encoding with a generated
+//! guard, a generated step, and one generated invariant:
+//!
+//! ```text
+//! first <= i && (i <= limit || i == first)
+//! ```
+//!
+//! This holds for every `for` loop, so the programmer never writes it — and
+//! without it nothing about the index would survive the havoc. The `i == first`
+//! disjunct covers an empty range, where the body never runs.
+//!
+//! Both bounds are snapshotted. A `for` evaluates its range once, and the
+//! snapshot is also what keeps the bound out of the havoc when the body assigns
+//! to a variable the range mentions.
+//!
+//! Termination needs no proof on either path: the index increases by one toward
+//! a fixed limit. A `decreases` clause is nevertheless checked rather than
+//! ignored, because it is an expression the programmer wrote and every other
+//! expression in the language is checked for well-definedness.
+//!
+//! ## Extension 11: `break` and `continue`
+//!
+//! Loop bodies are translated with explicit continuations. A sequence builds
+//! the continuation first, then translates the command in front of it; an
+//! interruption simply discards the continuation it was handed, so code after a
+//! `break` does not appear in the generated IVL at all. No flag is tested at
+//! each statement and no branching is added.
+//!
+//! [`LoopContext`] carries the nearest enclosing loop's two destinations.
+//! Normal completion and `continue` re-establish the invariant, check the
+//! variant, and end in `assume false`: one arbitrary iteration suffices for the
+//! inductive check. `break` establishes the exit invariant with `broke` true and
+//! leaves its path open, so it flows into the code after the loop carrying
+//! everything the body established. There is no separate break-exit branch.
+//!
+//! The AST provides an `ExprKind::Broke` leaf, so an invariant may say
+//! `broke ==> j == 7`. Each loop owns a private boolean, false at entry and
+//! true only on break paths, and [`replace_broke`] rewrites the leaf to it
+//! before safety checking and SMT. Nested loops resolve their own
+//! interruptions; `for` encoders translate bodies without an enclosing context,
+//! so an interruption inside a `for` is reported rather than silently targeting
+//! an outer loop.
+//!
+//! Translation still visits a discarded suffix, so an unsupported construct
+//! after a `break` is reported even though its commands never reach the IVL.
+//!
+//! ## Internal names
+//!
+//! Generated variables are prefixed `@pv_` and suffixed with the loop's source
+//! offset: `@pv_broke_`, `@pv_variant_`, `@pv_for_first_`, `@pv_for_limit_`,
+//! `@pv_for_variant_`. `@` cannot appear in a slang identifier, so they cannot
+//! clash with program text, and the offset keeps nested loops distinct — a
+//! shared variant snapshot would let an inner loop's assignment substitute into
+//! the outer loop's pending obligation.
 use slang::{
     ast::{Block, Case, Cases, Cmd, CmdKind, Expr, ExprKind, Name, Range, Type},
     Span,
@@ -310,6 +432,7 @@ pub(crate) fn for_to_ivl(
     name: &Name,
     range: &Range,
     invariants: &[Expr],
+    variant: Option<&Expr>,
     body: &Block,
     span: Span,
 ) -> Result<IVLCmd> {
@@ -317,51 +440,84 @@ pub(crate) fn for_to_ivl(
 
     match (&start.kind, &end.kind) {
         (ExprKind::Num(first), ExprKind::Num(limit)) => {
-            unroll(name, *first, *limit, invariants, body, span)
+            unroll(name, *first, *limit, invariants,variant, body, span)
         }
-        _ => for_with_invariants(name, start, end, invariants, body, span),
+        _ => for_with_invariants(name, start, end, invariants,variant, body, span),
     }
 }
 
-/// Emits the body once per value of a constant range.
+
 fn unroll(
     name: &Name,
     first: i64,
     limit: i64,
     invariants: &[Expr],
+    variant: Option<&Expr>,
     body: &Block,
     span: Span,
 ) -> Result<IVLCmd> {
-    // The range is half-open: `0..10` runs for 0 through 9.
     let iterations = limit.saturating_sub(first).max(0);
     if iterations > MAX_UNROLL {
         bail!("`for` range of {iterations} iterations exceeds the unrolling limit of {MAX_UNROLL}");
     }
 
+    let snapshot = Name::ident(format!("@pv_for_variant_{}", span.start()));
     let mut commands = Vec::new();
-    for value in first..limit {
-        // Binding the loop variable as an ordinary assignment is what makes
-        // unrolling free: weakest-precondition propagation substitutes it
-        // backwards, so each copy of the body sees its own concrete value.
-        commands.push(IVLCmd::assign(name, &Expr::num(value)).with_span(name.span));
 
+    for value in first..limit {
+        commands.push(IVLCmd::assign(name, &Expr::num(value)).with_span(name.span));
         commands.push(invariant_asserts(
             invariants,
             &format!("Invariant might not hold (iteration {value})"),
         ));
 
+        // A finite range terminates by construction, but a measure the
+        // programmer wrote is still an expression that must be well defined
+        // and must mean what it says.
+        if let Some(variant) = variant {
+            commands.push(prepend_checks(
+                variant,
+                IVLCmd::assert(
+                    &Expr::num(0).le(variant),
+                    &format!("Variant might be negative (iteration {value})"),
+                )
+                .with_span(variant.span),
+            ));
+            if value > first {
+                let previous = Expr::ident(snapshot.as_str(), &variant.ty);
+                commands.push(prepend_checks(
+                    variant,
+                    IVLCmd::assert(
+                        &variant.lt(&previous),
+                        &format!("Variant might not decrease (iteration {value})"),
+                    )
+                    .with_span(variant.span),
+                ));
+            }
+            commands.push(IVLCmd::assign(&snapshot, variant).with_span(variant.span));
+        }
+
         commands.push(cmd_to_ivlcmd(&body.cmd)?);
     }
+
+    // The invariant must also hold once the loop is over. The index at exit is
+    // `limit` when the range ran and `first` when it was empty, which is their
+    // maximum.
+    commands.push(IVLCmd::assign(name, &Expr::num(first.max(limit))).with_span(name.span));
+    commands.push(invariant_asserts(
+        invariants,
+        "Invariant might not hold on exit",
+    ));
 
     Ok(IVLCmd::seqs(&commands).with_span(span))
 }
 
-/// Lowers a `for` whose bounds are not literals to the `loop` encoding.
 fn for_with_invariants(
     name: &Name,
     start: &Expr,
     end: &Expr,
     invariants: &[Expr],
+    variant: Option<&Expr>,
     body: &Block,
     span: Span,
 ) -> Result<IVLCmd> {
@@ -420,11 +576,40 @@ fn for_with_invariants(
     let step = IVLCmd::assign(name, &index.add(&Expr::num(1))).with_span(name.span);
     let preserved = invariant_asserts(&all, "Invariant might not be preserved");
 
+    // A `for` terminates by construction, so a `decreases` clause proves
+    // nothing new -- but it is still an expression the programmer wrote, and
+    // every other expression in the language is checked. Ignoring it would
+    // accept `decreases 1 / 0` in silence. The encoding is the one Extension 8
+    // uses for `loop`: bounded below before the body, strictly smaller after.
+    let snapshot = Name::ident(format!("@pv_for_variant_{}", span.start()));
+    let (bounded, snapshot_assignment, decreased) = match variant {
+        Some(variant) => {
+            let previous = Expr::ident(snapshot.as_str(), &variant.ty);
+            (
+                prepend_checks(
+                    variant,
+                    IVLCmd::assert(&Expr::num(0).le(variant), "Variant might be negative")
+                        .with_span(variant.span),
+                ),
+                IVLCmd::assign(&snapshot, variant).with_span(variant.span),
+                prepend_checks(
+                    variant,
+                    IVLCmd::assert(&variant.lt(&previous), "Variant might not decrease")
+                        .with_span(variant.span),
+                ),
+            )
+        }
+        None => (IVLCmd::nop(), IVLCmd::nop(), IVLCmd::nop()),
+    };
+
     let enabled = IVLCmd::assume(&guard)
         .with_span(span)
+        .seq(&bounded)
+        .seq(&snapshot_assignment)
         .seq(&cmd_to_ivlcmd(&body.cmd)?)
         .seq(&step)
         .seq(&preserved)
+        .seq(&decreased)
         .seq(&IVLCmd::unreachable());
 
     let disabled = IVLCmd::assume(&!guard.clone()).with_span(span);
@@ -434,7 +619,6 @@ fn for_with_invariants(
             .with_span(span),
     )
 }
-
 /// Unrolling is linear in the iteration count, so a very large constant range
 /// would produce an unusable verification condition. The limit is arbitrary
 /// but large enough for any example in the assignment.
