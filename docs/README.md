@@ -17,6 +17,14 @@ restores name visibility, and the retained return is taken from the resolved
 body. Source types and spans are preserved. This is separate from assignment
 substitution and DSA; assignments still update the same resolved declaration.
 
+Before method translation, return positions are checked syntactically. Only a
+return at the end of the top-level method body is supported. Earlier returns,
+including those inside matches, loops, and for bodies, receive source errors
+at their own spans; the affected method is not translated or verified. Other
+methods are still checked. This deliberately rejects unsupported early-return
+control flow rather than silently verifying a different program, and does not
+implement Extension Feature 10. Unreachable branches are checked as well.
+
 Function recursion uses call-local induction facts, documented in `functions`.
 Body safety and recursive-call preconditions are proved first without the
 current candidate contract. Only then are guarded facts collected at actual

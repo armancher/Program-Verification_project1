@@ -210,6 +210,19 @@ impl slang_ui::Hook for App {
 
         // iterate all methods
         for m in file.methods() {
+            // Core A supports only a return at the end of the method body.
+            // Reject unsupported control flow before translating any of this
+            // method: a return lowered to nop must never allow verification
+            // of statements that would not execute in the source program.
+            if let Some(body) = &m.body {
+                let unsupported = unsupported_returns(&body.cmd);
+                if !unsupported.is_empty() {
+                    for span in unsupported {
+                        cx.error(span, "Early returns are not supported; return must be the final command of the method body");
+                    }
+                    continue;
+                }
+            }
             // Convert the method body to IVL and retain its final return value
             // so that `result` can be replaced in postconditions.
             let encoded = encode_method(m.as_ref())?;
@@ -329,6 +342,8 @@ fn parameter_declaration_anchor(method: &Method) -> Option<Expr> {
 /// before weakest-precondition propagation.
 /// Local declarations are first resolved to unique names. Both IVL and the
 /// retained return expression come from this same resolved body.
+/// The analysis entry point first rejects unsupported return positions using
+/// [`unsupported_returns`]; this encoder does not implement early-return flow.
 fn encode_method(method: &Method) -> Result<EncodedMethod> {
     let body = method
         .body
@@ -442,13 +457,45 @@ fn method_obligations(method: &Method, encoded: &EncodedMethod) -> Result<Vec<Ob
 ///
 /// Sequential commands may be nested by the parser, so only the final command
 /// of a sequence is inspected recursively. Returns elsewhere are intentionally
-/// ignored because early returns are outside Core Feature A.
+/// excluded by [`unsupported_returns`] before method translation, because early
+/// returns are outside Core Feature A.
 fn final_return_expr(cmd: &Cmd) -> Option<&Expr> {
     match &cmd.kind {
         CmdKind::Return { expr } => expr.as_ref(),
         CmdKind::Seq(_, second) => final_return_expr(second),
         _ => None,
     }
+}
+
+/// Returns source spans of returns outside the supported final position.
+///
+/// Only the right-hand suffix of a top-level sequence can contain the final
+/// return. A return in a match, loop, or for body is always unsupported, even
+/// when that enclosing command is last in the method. Every syntactic branch
+/// is visited, including unreachable ones: this checks the supported language
+/// subset, not path feasibility. Reporting all spans lets analysis skip only
+/// the affected method and continue checking independent methods.
+fn unsupported_returns(cmd: &Cmd) -> Vec<slang::Span> {
+    fn collect(cmd: &Cmd, final_position: bool, spans: &mut Vec<slang::Span>) {
+        match &cmd.kind {
+            CmdKind::Return { .. } if !final_position => spans.push(cmd.span),
+            CmdKind::Seq(first, second) => {
+                collect(first, false, spans);
+                collect(second, final_position, spans);
+            }
+            CmdKind::Match { body } | CmdKind::Loop { body, .. } => {
+                for case in &body.cases {
+                    collect(&case.cmd, false, spans);
+                }
+            }
+            CmdKind::For { body, .. } => collect(&body.cmd, false, spans),
+            _ => {}
+        }
+    }
+
+    let mut spans = Vec::new();
+    collect(cmd, true, &mut spans);
+    spans
 }
 
 /// Encodes a slang command into IVL.
