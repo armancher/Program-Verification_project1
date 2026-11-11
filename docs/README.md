@@ -17,6 +17,23 @@ restores name visibility, and the retained return is taken from the resolved
 body. Source types and spans are preserved. This is separate from assignment
 substitution and DSA; assignments still update the same resolved declaration.
 
+Function recursion uses call-local induction facts, documented in `functions`.
+Body safety and recursive-call preconditions are proved first without the
+current candidate contract. Only then are guarded facts collected at actual
+recursive calls and included inside the implementation proof's formal-parameter
+quantifier. They are not separate global assumptions and cannot justify the
+function's base case. A failed function still publishes no logical facts.
+This does not add termination checking or mutual-recursion support.
+
+Known limitation: recursive function termination and the existence of a model
+for recursive equations are not checked. The input language does not allow a
+function `decreases` annotation. An inconsistent recursive equation can therefore
+compromise soundness when published; call-local induction facts do not solve
+this separate issue. This limitation is retained explicitly, not treated as a
+guarantee that the assignment permits such inputs. See the `functions` rustdoc
+for details. Limited unfolding addresses solver behavior, not this termination
+proof obligation.
+
 Generate the complete documentation, including private implementation modules,
 with:
 

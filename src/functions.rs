@@ -17,21 +17,23 @@
 //!                ==> E[result := B]
 //! ```
 //!
-//! For a directly recursive body, the last two checks are performed while the
-//! function's candidate postconditions are available in a temporary solver
-//! scope. This is the induction hypothesis used for recursion; the definition
-//! equation is not in that scope, avoiding a direct circular proof. A
-//! non-recursive body is checked without those candidate postconditions, so a
-//! contradictory postcondition cannot prove itself through an inconsistent
-//! temporary context.
+//! Body safety, including recursive-call preconditions, is checked without
+//! the current function's candidate contract. Only after all body safety
+//! checks pass do we collect induction facts at actual recursive calls. Each
+//! fact has the form `path && R[args := actuals] ==> E[result := f(actuals)]`.
+//! These facts are additional pointwise antecedents of the last two checks,
+//! inside the same `forall args`; they are never separate universal solver
+//! assumptions. Thus a call in one branch cannot justify another branch or
+//! make an inconsistent contract prove its own base case. The definition
+//! equation is likewise unavailable during these checks.
 //!
 //! If every check succeeds, the verifier atomically publishes the proved
 //! safety lemmas, the guarded definition
 //! `forall args :: R ==> f(args) == B`, and guarded postconditions
 //! `forall args :: R ==> E[result := f(args)]`. Guarding both facts leaves a
 //! partial function unconstrained outside its precondition. At a valid call,
-//! the call-site check establishes `R`, after which the postcondition remains
-//! available as the induction hypothesis. Abstract functions omit the
+//! the call-site check establishes `R`, after which the published postcondition
+//! is available for modular reasoning. Abstract functions omit the
 //! body-related checks and definition equation, but still require their
 //! requirements and postconditions to be well-defined under the same guard.
 //! As with domain axioms, the verifier does not check consistency of these
@@ -40,12 +42,26 @@
 //!
 //! Signatures are available for forward references, but verified facts are
 //! published in source order. Self-recursion is supported through the
-//! temporary induction hypotheses above; mutually recursive functions, or a
+//! call-local induction hypotheses above; mutually recursive functions, or a
 //! function proof that needs the contract of a later declaration, require a
-//! separate dependency/SCC pipeline and are not implemented here. Termination,
-//! and therefore the existence of a model for arbitrary recursive equations,
-//! remains the programmer's responsibility; a limited-function encoding is
-//! left to the corresponding total-correctness extension.
+//! separate dependency/SCC pipeline and are not implemented here.
+//!
+//! # Limitation: recursive termination is not checked
+//!
+//! No termination measure is inferred or checked for recursive functions;
+//! slang does not accept `decreases` on function declarations. Successful
+//! verification therefore does not establish termination or the existence of
+//! a model for arbitrary recursive equations. For example, an equation such
+//! as `f(x) == !f(x)` for a Boolean function is inconsistent and could make
+//! unrelated obligations verify after publication. Call-local induction facts
+//! fix overly broad use of candidate contracts, but do not remove this
+//! separate soundness limitation. The README does not explicitly request a
+//! function-termination check; that omission is not a soundness guarantee.
+//! Limited-function encoding to control SMT unfolding is a separate,
+//! unimplemented refinement, not a proof of source-function termination.
+//!
+//! Requiring call legality without induction facts is conservative: a legal
+//! call whose precondition needs an earlier recursive result may be rejected.
 //!
 //! Function calls are handled by [`crate::well_definedness`]: actual arguments
 //! are checked recursively, formal parameters are simultaneously substituted
@@ -55,7 +71,7 @@
 
 use crate::obligation::Obligation;
 use crate::{encode_obligations, substitution, verify_obligations, well_definedness};
-use slang::ast::{Expr, ExprKind, Function, FunctionRef, Quantifier, Specification};
+use slang::ast::{Expr, ExprKind, Function, FunctionRef, Op, Quantifier, Specification};
 use slang_ui::prelude::*;
 
 /// Declares every user-defined function signature without adding logical
@@ -94,15 +110,8 @@ where
         .iter()
         .flat_map(well_definedness::proof_obligations)
         .collect();
-    let requirement_result = prove_checks(
-        cx,
-        solver,
-        &function.args,
-        &[],
-        &requirement_checks,
-        &[],
-        true,
-    )?;
+    let requirement_result =
+        prove_checks(cx, solver, &function.args, &[], &requirement_checks, true)?;
 
     let ensures: Vec<_> = function
         .specifications
@@ -144,7 +153,6 @@ where
         &function.args,
         &public_assumptions,
         &public_ensure_checks,
-        &[],
         true,
     )?;
 
@@ -153,15 +161,6 @@ where
     let mut definition_axiom = None;
 
     if let Some(body) = &function.body {
-        // Candidate postconditions are induction hypotheses only when the body
-        // actually calls this function. Giving them to a non-recursive body
-        // could make an inconsistent contract prove its own implementation.
-        let induction_hypotheses: &[Expr] = if contains_self_call(body, function) {
-            &postcondition_axioms
-        } else {
-            &[]
-        };
-
         // Candidate postconditions may be used only after their public safety
         // checks have all passed. They are induction hypotheses, not yet
         // globally published facts.
@@ -180,7 +179,6 @@ where
                 &function.args,
                 &entry_assumptions,
                 &body_checks,
-                induction_hypotheses,
                 true,
             )?;
             succeeded &= body_result.all_proved;
@@ -193,6 +191,12 @@ where
                     .iter()
                     .map(|check| check.formula.clone()),
             );
+            // A candidate contract must never establish its own call's
+            // legality. Collect facts only after every body check succeeds;
+            // keep them under the same formal binders as the proof target.
+            if body_result.all_proved {
+                collect_recursive_call_facts(body, function, None, &mut implementation_assumptions);
+            }
 
             for (span, ensure) in &ensures {
                 // Compute safety before substituting the body. This checks the
@@ -211,7 +215,6 @@ where
                     &function.args,
                     &implementation_assumptions,
                     &implementation_checks,
-                    induction_hypotheses,
                     false,
                 )?;
                 succeeded &= implementation_result.all_proved;
@@ -234,7 +237,6 @@ where
                     &function.args,
                     &postcondition_assumptions,
                     std::slice::from_ref(&postcondition),
-                    induction_hypotheses,
                     false,
                 )?;
                 succeeded &= postcondition_result.all_proved;
@@ -283,24 +285,20 @@ struct CheckResult {
 /// Proves checks independently under the same pointwise assumptions.
 ///
 /// Only checks actually proved are returned for use in later antecedents. The
-/// optional hypotheses are asserted in a fresh temporary scope for every
-/// query; they are used for recursive reasoning and never escape that scope.
+/// assumptions, including call-local induction facts, stay inside the same
+/// universal quantifier as the target. No candidate contract is asserted as
+/// an independent solver axiom during these checks.
 fn prove_checks<'st, B>(
     cx: &'st slang_ui::Context,
     solver: &mut smtlib::Solver<'st, B>,
     formals: &[slang::ast::Var],
     assumptions: &[Expr],
     checks: &[Obligation],
-    hypotheses: &[Expr],
     retain_as_lemmas: bool,
 ) -> Result<CheckResult>
 where
     B: smtlib::Backend,
 {
-    let hypothesis_formulas: Vec<_> = hypotheses
-        .iter()
-        .map(|hypothesis| -> Result<_> { Ok(hypothesis.smt(cx.smt_st())?.as_bool()?) })
-        .collect::<Result<_>>()?;
     let mut proved_checks = Vec::new();
     let mut proved_lemmas = Vec::new();
 
@@ -310,12 +308,7 @@ where
         guarded.formula = forall(formals, guarded.formula);
         let encoded = encode_obligations(cx, vec![guarded.clone()])?;
 
-        let proved = solver.scope(|solver| {
-            for hypothesis in &hypothesis_formulas {
-                solver.assert(*hypothesis)?;
-            }
-            verify_obligations(cx, solver, encoded)
-        })?;
+        let proved = verify_obligations(cx, solver, encoded)?;
 
         if !proved.is_empty() {
             proved_checks.push(check.clone());
@@ -341,35 +334,92 @@ fn call_with_formals(function: &Function, function_ref: FunctionRef) -> Expr {
     Expr::call(function.name.clone(), arguments, function_ref).with_span(function.name.span)
 }
 
-/// Returns whether `expr` contains a direct call to `current`.
+/// Collects candidate postconditions only at direct recursive calls.
 ///
-/// Function references have already been resolved by type checking, so the
-/// comparison uses the referenced declaration rather than only the spelling at
-/// the call site. Calls nested in arguments and every composite expression are
-/// inspected recursively. Mutual recursion intentionally requires a separate
-/// call-graph/SCC analysis and is not detected here.
-fn contains_self_call(expr: &Expr, current: &Function) -> bool {
+/// Callers must first prove the body's safety without these facts. Traversal
+/// records expression evaluation paths, not executions or values: implication
+/// and conditional branches extend the guard; ordinary operators are strict,
+/// consistently with well-definedness. Actual arguments are visited first,
+/// but the called body is never expanded. Only simultaneous, capture-avoiding
+/// substitution instantiates its contract.
+///
+/// Quantified facts are conservatively universal for either quantifier kind.
+/// Outer guards stay outside the binders to avoid capturing their free names.
+/// Returned expressions are pointwise proof assumptions, not global lemmas.
+fn collect_recursive_call_facts(
+    expr: &Expr,
+    current: &Function,
+    guard: Option<&Expr>,
+    facts: &mut Vec<Expr>,
+) {
     match &expr.kind {
-        ExprKind::Prefix(_, operand) => contains_self_call(operand, current),
+        ExprKind::Prefix(_, operand) => {
+            collect_recursive_call_facts(operand, current, guard, facts)
+        }
+        ExprKind::Infix(left, Op::Imp, right) => {
+            collect_recursive_call_facts(left, current, guard, facts);
+            let right_guard = extend_path(guard, left);
+            collect_recursive_call_facts(right, current, Some(&right_guard), facts);
+        }
         ExprKind::Infix(left, _, right) => {
-            contains_self_call(left, current) || contains_self_call(right, current)
+            collect_recursive_call_facts(left, current, guard, facts);
+            collect_recursive_call_facts(right, current, guard, facts);
         }
         ExprKind::Ite(condition, then_expr, else_expr) => {
-            contains_self_call(condition, current)
-                || contains_self_call(then_expr, current)
-                || contains_self_call(else_expr, current)
+            collect_recursive_call_facts(condition, current, guard, facts);
+            let then_guard = extend_path(guard, condition);
+            collect_recursive_call_facts(then_expr, current, Some(&then_guard), facts);
+            let negated_condition = !condition.as_ref().clone();
+            let else_guard = extend_path(guard, &negated_condition);
+            collect_recursive_call_facts(else_expr, current, Some(&else_guard), facts);
         }
-        ExprKind::Quantifier(_, _, body) => contains_self_call(body, current),
+        ExprKind::Quantifier(_, variables, body) => {
+            let mut local_facts = Vec::new();
+            collect_recursive_call_facts(body, current, None, &mut local_facts);
+            for fact in local_facts {
+                let quantified = forall(variables, fact);
+                facts.push(match guard {
+                    Some(guard) => guard.imp(&quantified),
+                    None => quantified,
+                });
+            }
+        }
         ExprKind::FunctionCall { args, function, .. } => {
+            for argument in args {
+                collect_recursive_call_facts(argument, current, guard, facts);
+            }
             let target = function
                 .get()
                 .expect("type-checked function call must have a resolved target");
-            target.name == current.name
-                || args
-                    .iter()
-                    .any(|argument| contains_self_call(argument, current))
+            if target.name != current.name {
+                return;
+            }
+            assert_eq!(target.args.len(), args.len(), "type-checked call arity");
+            let substitutions: Vec<_> = target
+                .args
+                .iter()
+                .zip(args)
+                .map(|(formal, actual)| (formal.name.as_str(), actual))
+                .collect();
+            let mut assumptions: Vec<_> = guard.cloned().into_iter().collect();
+            assumptions.extend(target.requires().map(|requirement| {
+                substitution::substitute_free_idents(requirement, &substitutions)
+            }));
+            for ensure in target.ensures() {
+                let instantiated = substitution::substitute_free_idents(ensure, &substitutions);
+                let instantiated = substitution::substitute_result(&instantiated, expr);
+                facts.push(imply_all(&assumptions, instantiated));
+            }
         }
-        _ => false,
+        _ => {}
+    }
+}
+
+/// Extends the evaluation path without changing the original expression.
+fn extend_path(guard: Option<&Expr>, condition: &Expr) -> Expr {
+    match guard {
+        Some(guard) => guard.and(condition),
+        None => condition.clone(),
     }
 }
 
@@ -408,3 +458,7 @@ fn forall(formals: &[slang::ast::Var], formula: Expr) -> Expr {
         Expr::quantifier(Quantifier::Forall, formals, &formula).with_span(span)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/functions_tests.rs"]
+mod tests;
