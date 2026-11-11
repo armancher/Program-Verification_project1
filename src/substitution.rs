@@ -4,6 +4,8 @@
 //! accounting for quantifier bindings. Weakest-precondition propagation needs
 //! the standard logical substitution that replaces only free occurrences and
 //! alpha-renames quantified variables when necessary to avoid capture.
+//! The same helpers instantiate function/method contracts and replace `result`.
+//! This module rewrites expressions only; it neither proves nor assumes them.
 
 use std::collections::HashSet;
 
@@ -168,6 +170,8 @@ fn substitute(
     }
 }
 
+/// Reserves the first generated name absent from both source and replacements,
+/// including their bound names, so alpha-renaming cannot create a collision.
 fn fresh_name(base: &str, used_names: &mut HashSet<String>, index: &mut usize) -> String {
     loop {
         let candidate = format!("{base}_pv{index}");
@@ -227,6 +231,7 @@ fn rename_bound_occurrences(expr: &Expr, from: &str, to: &str) -> Expr {
     }
 }
 
+/// Collects free identifier leaves; quantifier-bound occurrences are excluded.
 fn free_identifiers(expr: &Expr) -> HashSet<String> {
     fn collect(expr: &Expr, bound: &HashSet<String>, identifiers: &mut HashSet<String>) {
         match &expr.kind {
@@ -262,6 +267,7 @@ fn free_identifiers(expr: &Expr) -> HashSet<String> {
     identifiers
 }
 
+/// Collects free and bound names solely to reserve them during freshening.
 fn all_identifiers(expr: &Expr) -> HashSet<String> {
     fn collect(expr: &Expr, identifiers: &mut HashSet<String>) {
         match &expr.kind {

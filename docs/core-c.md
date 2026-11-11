@@ -1,7 +1,7 @@
 # Core Feature C: error reporting
 
-Status: implemented across `src/lib.rs`, `src/loops.rs`, `src/well_definedness.rs`
-and `src/functions.rs`; illustrated by `tests/core-c-*.slang`.
+Status: implemented across the verification pipeline; illustrated by
+`tests/core-c-*.slang` and the structural/termination regressions.
 
 The shared pipeline is described in the crate documentation; this document
 records what the verifier reports, where each diagnostic is created, and the
@@ -17,7 +17,7 @@ solver results become diagnostics.
 
 ## Where diagnostics are produced
 
-Every diagnostic in the verifier passes through one `match` in
+Diagnostics from proof obligations pass through one `match` in
 `verify_obligations`:
 
 ```rust
@@ -32,6 +32,11 @@ match result {
 constructed and are never rewritten afterwards. Reporting quality is therefore
 decided at construction sites; `verify_obligations` only chooses the severity.
 
+Structural checks report directly through `cx.error`: unsupported return
+positions, unsupported mutual function recursion, and failure to infer a
+function termination measure do not pass through this dispatcher. Termination
+candidate trials are silent; only failure of the whole search is reported.
+
 ## The diagnostics
 
 | message | constructed in | span points at |
@@ -44,6 +49,9 @@ decided at construction sites; `verify_obligations` only chooses the severity.
 | `Modulo by zero might occur` | `well_definedness::collect_checks` | the modulo expression |
 | ``Precondition `P` might not hold`` | `well_definedness::collect_checks` | the call expression |
 | `Function postcondition might not hold` | `functions::verify` | the `ensures` clause |
+| `Early returns are not supported; ...` | method return-position validation | the unsupported `return` command |
+| `Mutually recursive functions are not supported` | `functions::verify_all` | each function name in the cycle |
+| `Cannot prove function termination ...` | `functions::termination::prove` | the function name |
 | `<message>: the solver could not decide this` | `verify_obligations` | inherited from the obligation |
 
 The last row is a warning rather than an error: an `unknown` result means the
@@ -55,9 +63,9 @@ from the programmer.
 
 Loop diagnostics answer the two questions the assignment asks directly.
 
-*Entry or iteration* is answered by asserting the invariant twice with
-different messages: once before the havoc, and once at the end of every body
-branch.
+*Entry or iteration* is answered by checking the invariant before the havoc
+and on normal/continue iteration completion, with different messages. Break
+paths instead check exit invariants with a separate `on break` message.
 
 *Which branch* is answered by numbering branches from 1 in source order and
 naming the guard that selected the branch:
@@ -103,11 +111,9 @@ supplementary output, because panes are a separate list from reports.
 
 ### Divisor text is not included in safety messages
 
-Naming the divisor — `Division by zero: `y` might be zero` — was implemented and
-then reverted. The span already underlines the division expression, so the
-message added little, while the change broke seven unit tests that assert the
-exact message text. The precondition case is different: there the span cannot
-disambiguate, because every precondition of a call shares it.
+The span already underlines the division expression, so the message stays
+short. Preconditions include the instantiated formula because several
+preconditions can fail at the same call span.
 
 ### Entry and preservation share a span
 
@@ -130,7 +136,9 @@ single-byte newline. With CRLF line endings and a blank line before an
 `@CheckError` comment, those two bytes land on the blank line instead of the
 comment line and the expected error is computed one line too early. Three tests
 failed this way on a Windows checkout while passing elsewhere. Normalizing line
-endings fixes it for every platform without modifying the provided harness.
+endings avoids this platform difference without changing the line-marker
+convention. The shared result checker additionally rejects internal analysis
+errors before comparing report lines.
 
 ## Examples
 

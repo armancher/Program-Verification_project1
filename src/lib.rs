@@ -16,10 +16,11 @@
 //!
 //! ```text
 //! checked slang AST
+//!     -> supported-return-position check
 //!     -> AST with unique local declaration names
 //!     -> source-spanned IVL commands
 //!     -> labelled proof obligations
-//!     -> SMT formulas
+//!     -> existential lowering and SMT conversion
 //!     -> independent solver checks and diagnostics
 //! ```
 //!
@@ -41,6 +42,8 @@
 //! dedicated IVL command. It is substituted capture-avoidantly for `result`
 //! in each postcondition. This representation relies on the Core A restriction
 //! that a value-returning method ends with its return command.
+//! `unsupported_returns` rejects earlier returns, including those inside
+//! branches and loops, before translating the affected method.
 //!
 //! ### Proof obligations
 //!
@@ -64,11 +67,24 @@
 //! ### Contracts
 //!
 //! Preconditions restrict body and postcondition obligations rather than being
-//! asserted globally in the solver. Their well-definedness properties are
-//! checked independently and, once established, are available when proving
-//! subsequent obligations. Every postcondition and each of its safety checks
-//! remains a distinct exit obligation; one failed `ensures` therefore does not
-//! suppress diagnostics for another.
+//! asserted globally in the solver. Their safety formulas are both independent
+//! entry obligations and antecedents of body/exit obligations. Verification
+//! therefore requires those checks as well as the properties they guard.
+//! Each postcondition is guarded only by its own safety checks, which remain
+//! separate exit obligations. Neither its truth nor its safety checks justify
+//! a different postcondition, preserving independent diagnostics.
+//!
+//! Unlike function proofs, this method encoding does not dynamically select
+//! successful checks before building later formulas: safety checks are both
+//! required properties and logical antecedents. A method verifies only if all
+//! its obligations pass. Its preconditions and safety formulas are not retained
+//! as file-wide solver lemmas; parameter declaration anchors add no information.
+//!
+//! Multiple `requires` clauses form a conjunction, not an ordered sequence.
+//! Their safety checks are proved without assuming any requirement. Thus
+//! `requires x != 0` does not establish the safety of a separate
+//! `requires 10 / x > 0`; a guard must occur inside the expression whose
+//! evaluation it protects. The same rule applies to function requirements.
 //!
 //! Method parameters are made visible to SMT once per method using a
 //! tautological declaration anchor. This works around the dependency's failure
@@ -80,6 +96,7 @@
 //! Before an expression is evaluated, `well_definedness` generates checks
 //! for division and remainder by zero. Executable expressions receive IVL
 //! assertions, while contracts and axioms receive direct proof obligations.
+//! Calls to user-defined functions also check their arguments and preconditions.
 //! For quantified expressions the implementation conservatively requires the
 //! body to be well-defined for every bound value. This is sound but may be
 //! incomplete for existential formulas, which is permitted by the project
@@ -92,6 +109,8 @@
 //! solver scope: `unsat` proves it, `sat` reports its stored error, and
 //! `unknown` produces a warning. Independent scopes prevent one obligation
 //! from becoming an assumption for an unrelated one.
+//! Unsupported return positions and function-termination failures are reported
+//! directly rather than through this obligation-result dispatcher.
 //!
 //! ### Scope and tests
 //!
@@ -103,6 +122,11 @@
 //! ordered matches, contracts, return handling, and capture avoidance.
 //! End-to-end examples in `tests/core-a-*.slang` cover both successful and
 //! failing verification, including the examples supplied by the assignment.
+//!
+//! ## Extension Feature 5: domains
+//!
+//! `domains` describes sort/function declarations, axiom safety checks, and
+//! trusted global axioms. `smt_encoding` documents the shared solver boundary.
 //!
 //! ## Extension Feature 6: user-defined functions
 //!
@@ -141,6 +165,7 @@ use obligation::Obligation;
 use slang::ast::{Case, Cmd, CmdKind, Expr, ExprKind, Method, Quantifier, Specification, Var};
 use slang_ui::prelude::*;
 
+/// Analysis hook connecting the verifier pipeline to slang-ui.
 pub struct App;
 
 /// Result of translating a method into the information needed for verification.
@@ -162,7 +187,8 @@ impl slang_ui::Hook for App {
             return Ok(());
         }
 
-        // get reference to z3 solver
+        // Keep shared domain/function facts in this solver; method queries
+        // below use separate temporary scopes.
         let mut solver = cx.solver()?;
 
         // Domain declarations belong to the whole source file and must remain
@@ -207,7 +233,7 @@ impl slang_ui::Hook for App {
         // safety lemma, definition equation, or postcondition axiom.
         functions::verify_all(cx, &mut solver, file)?;
 
-        // iterate all methods
+        // Verify each method independently using the shared global facts.
         for m in file.methods() {
             // Core A supports only a return at the end of the method body.
             // Reject unsupported control flow before translating any of this
@@ -333,7 +359,7 @@ fn parameter_declaration_anchor(method: &Method) -> Option<Expr> {
         .reduce(|parameters, parameter| parameters.and(&parameter))
 }
 
-/// Encodes a Core Feature A method.
+/// Resolves and translates a method body, retaining its final return expression.
 ///
 /// A value-returning method must end in `return <expr>`. The returned
 /// expression is cloned with its source span intact and stored outside the
@@ -410,9 +436,8 @@ fn method_obligations(method: &Method, encoded: &EncodedMethod) -> Result<Vec<Ob
         let postcondition =
             Obligation::new(formula, *span, "Postcondition might not hold".to_owned());
 
-        // Once this postcondition's checks have been proved, their formulas
-        // are available while proving the postcondition itself. Checks from a
-        // different `ensures` are deliberately not assumed here.
+        // Guard this postcondition by its own safety checks, which also have
+        // independent obligations. Do not assume another ensures' checks.
         let mut guarded_postcondition = vec![postcondition];
         for check in checks.iter().rev() {
             guarded_postcondition = imply_obligations(&check.formula, guarded_postcondition);
@@ -434,8 +459,8 @@ fn method_obligations(method: &Method, encoded: &EncodedMethod) -> Result<Vec<Ob
         }
     }
 
-    // After the checks have been proved, both their formulas and all
-    // preconditions can be used for every body and postcondition obligation.
+    // Use the safety formulas and all preconditions as antecedents of body
+    // and exit obligations; the safety checks must also hold independently.
     // Nested implications are equivalent to one conjunction in the antecedent:
     // `D1 ==> (D2 ==> (R1 ==> (R2 ==> G)))`
     // equals `(D1 && D2 && R1 && R2) ==> G`.
@@ -503,14 +528,15 @@ fn unsupported_returns(cmd: &Cmd) -> Vec<slang::Span> {
 /// - inserts well-definedness assertions before evaluated expressions;
 /// - translates initialized variable definitions into assignments;
 /// - translates uninitialized variable definitions into havoc commands;
-/// - preserves the source order of sequential commands.
+/// - preserves the source order of sequential commands;
 /// - encodes ordered matches so that only the first enabled case runs and an
 ///   unmatched execution continues after the match.
-/// - translates a final return into expression-safety checks followed by a
+/// - translates a supported final return into expression-safety checks and a
 ///   no-op; its value is retained separately by [`encode_method`].
 ///
-/// Each original command retains its source span. Generated safety assertions
-/// retain the span of the partial expression that caused them.
+/// Source-derived assignments and assertions retain command spans. Generated
+/// safety assertions use the span of the expression that caused them;
+/// synthetic control-flow nodes may have default spans.
 ///
 /// Returns an error for command kinds that are not supported yet.
 /// Production method bodies must first pass through [`scopes::resolve_locals`]

@@ -1,7 +1,7 @@
-//! Verification conditions generated while traversing IVL commands.
+//! Source-labelled verification conditions for commands, contracts, and axioms.
 //!
 //! Obligations remain expressed as slang [`Expr`] values until the analysis
-//! phase converts them to SMT. Keeping the formula together with its source
+//! boundary converts them to SMT. Keeping the formula together with its source
 //! location and diagnostic message allows the solver to report a failed
 //! verification condition at the program construct that originated it.
 
@@ -16,7 +16,8 @@ use slang_ui::prelude::slang::{ast::Expr, Span};
 /// construct that generated the obligation.
 #[derive(Debug, Clone)]
 pub struct Obligation {
-    /// Formula that must be valid under the method's preconditions.
+    /// Formula checked for validity in the current solver context. Local
+    /// assumptions, such as method preconditions, are encoded in the formula.
     pub formula: Expr,
 
     /// Source location of the construct that generated this obligation.

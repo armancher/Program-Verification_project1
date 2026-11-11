@@ -110,8 +110,8 @@ impl Resolver {
                 args: self.expressions(args)?,
                 function: function.clone(),
             },
-            // Old refers to parameters/globals at method entry, not to a local
-            // shadowing them. Its existing downstream support is unchanged.
+            // Leave Old unchanged: this naming pass does not implement
+            // entry-state snapshots or global-variable semantics.
             ExprKind::Bool(_)
             | ExprKind::Num(_)
             | ExprKind::Old(_)

@@ -7,9 +7,19 @@
 //! even when a bound variable has the same name. Guards introduced inside the
 //! quantified body remain inside it.
 //!
+//! `&&` and `||` require both operands to be well-defined, unlike Rust's
+//! short-circuit operators. For `G ==> H`, checks in `G` are unconditional
+//! relative to the surrounding path, while checks in `H` are guarded by `G`.
+//! For `C ? A : B`, check `C` first and guard the branches by `C` and `!C`.
+//!
 //! For both forall and exists, safety is conservatively required at every
 //! bound value. This deliberately prioritizes soundness over completeness for
 //! existential expressions.
+//!
+//! Division and modulo require a nonzero denominator. Function calls first
+//! check their arguments, then each instantiated precondition. [`assertion_commands`]
+//! inserts these checks into IVL; [`proof_obligations`] exposes the same checks
+//! directly for contracts and domain axioms. Neither function invokes SMT.
 
 use crate::ivl::IVLCmd;
 use crate::obligation::Obligation;
