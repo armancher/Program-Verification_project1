@@ -1,9 +1,8 @@
 //! Checks guard scope for both forall and exists before SMT conversion.
 //!
-//! End-to-end quantified-guard regressions currently use forall because the
-//! smtlib-lowlevel constant collector panics on an original Exists term.
-//! That separate backend limitation does not prevent checking the universally
-//! quantified safety obligations generated here for existential expressions.
+//! Both quantifier kinds retain their original safety policy. Existential
+//! truth formulas are separately rewritten by `smt_encoding` only at the
+//! solver boundary; these tests inspect the original safety obligations.
 
 use crate::*;
 use slang::ast::Op;

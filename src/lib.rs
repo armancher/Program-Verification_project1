@@ -129,6 +129,7 @@ mod loops;
 mod methods;
 pub mod obligation;
 mod scopes;
+mod smt_encoding;
 mod substitution;
 mod well_definedness;
 
@@ -192,13 +193,13 @@ impl slang_ui::Hook for App {
         let axiom_checks = encode_obligations(cx, axiom_checks)?;
         let proved_checks = verify_obligations(cx, &mut solver, axiom_checks)?;
         for check in proved_checks {
-            solver.assert(check.formula.smt(cx.smt_st())?.as_bool()?)?;
+            solver.assert(smt_encoding::boolean(&check.formula, cx.smt_st())?)?;
         }
 
         // Axioms are trusted domain assumptions rather than properties to
         // prove. They remain in the file-wide scope for every method.
         for axiom in axioms {
-            solver.assert(axiom.expr.smt(cx.smt_st())?.as_bool()?)?;
+            solver.assert(smt_encoding::boolean(&axiom.expr, cx.smt_st())?)?;
         }
 
         // Function facts are published atomically by the feature pipeline:
@@ -232,7 +233,7 @@ impl slang_ui::Hook for App {
             let obligations = method_obligations(m.as_ref(), &encoded)?;
             let obligations = encode_obligations(cx, obligations)?;
             let parameter_anchor = parameter_declaration_anchor(m.as_ref())
-                .map(|anchor| -> Result<_> { Ok(anchor.smt(cx.smt_st())?.as_bool()?) })
+                .map(|anchor| smt_encoding::boolean(&anchor, cx.smt_st()))
                 .transpose()?;
 
             // open a solver scope for this method
@@ -307,7 +308,7 @@ fn encode_obligations<'st>(
         .into_iter()
         .map(|source| {
             Ok(EncodedObligation {
-                formula: source.formula.smt(cx.smt_st())?.as_bool()?,
+                formula: smt_encoding::boolean(&source.formula, cx.smt_st())?,
                 source,
             })
         })

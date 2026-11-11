@@ -70,7 +70,7 @@
 //! the SMT solver instantiates the published universal axioms.
 
 use crate::obligation::Obligation;
-use crate::{encode_obligations, substitution, verify_obligations, well_definedness};
+use crate::{encode_obligations, smt_encoding, substitution, verify_obligations, well_definedness};
 use slang::ast::{Expr, ExprKind, Function, FunctionRef, Op, Quantifier, Specification};
 use slang_ui::prelude::*;
 
@@ -259,13 +259,13 @@ where
             .chain(public_ensure_result.proved_lemmas)
             .chain(body_safety_lemmas)
         {
-            solver.assert(lemma.smt(cx.smt_st())?.as_bool()?)?;
+            solver.assert(smt_encoding::boolean(&lemma, cx.smt_st())?)?;
         }
         if let Some(definition_axiom) = definition_axiom {
-            solver.assert(definition_axiom.smt(cx.smt_st())?.as_bool()?)?;
+            solver.assert(smt_encoding::boolean(&definition_axiom, cx.smt_st())?)?;
         }
         for postcondition in postcondition_axioms {
-            solver.assert(postcondition.smt(cx.smt_st())?.as_bool()?)?;
+            solver.assert(smt_encoding::boolean(&postcondition, cx.smt_st())?)?;
         }
     }
 

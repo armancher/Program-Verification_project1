@@ -4,6 +4,15 @@ Rustdoc is the canonical implementation documentation for this verifier. Each
 feature has a module-level overview explaining its complete encoding, while
 types and functions document their local responsibilities next to the code.
 
+The `smt_encoding` module is the shared Boolean-formula conversion boundary.
+It recursively rewrites `exists vars :: G` as `!(forall vars :: !G)` before
+calling the provided SMT conversion. This works around unimplemented `Exists`
+cases in `smtlib-lowlevel`'s constant collection and sort stripping without
+modifying the dependency. It applies to proof obligations, domain axioms,
+published function contracts/definitions, and safety lemmas. Earlier
+well-definedness generation, substitutions, and WP are unchanged; types,
+binders, references, and diagnostic source spans are preserved.
+
 The crate-level documentation in `src/lib.rs` describes Core Feature A and the
 shared verification pipeline. The `domains` module documents Extension Feature
 5, the `functions` module documents Extension Feature 6, and `loops` describes
