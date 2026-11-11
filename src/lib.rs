@@ -637,6 +637,7 @@ pub(crate) fn cmd_to_ivlcmd_with_continuation(
             name,
             range,
             invariants,
+            variant,
             body,
             ..
         } => {
@@ -644,7 +645,7 @@ pub(crate) fn cmd_to_ivlcmd_with_continuation(
             // cmd_to_ivlcmd, with no outer context, so interruptions cannot
             // accidentally target an enclosing loop. Nested loops create their
             // own context as usual.
-            loops::for_to_ivl(name, range, invariants, body, cmd.span)
+            loops::for_to_ivl(name, range, invariants, variant.as_ref(), body, cmd.span)
         }
         c => bail!("not yet implemented: cmd_to_ivlcmd {c:?}"),
     }?;
