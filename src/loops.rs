@@ -140,31 +140,9 @@
 //! clash with program text, and the offset keeps nested loops distinct — a
 //! shared variant snapshot would let an inner loop's assignment substitute into
 //! the outer loop's pending obligation.
-//! Each loop owns a fresh internal boolean for the contextual `broke`
-//! expression. It is false at entry and true only on actual break paths.
-//! Nested loops resolve their own interruptions. For encoders deliberately
-//! translate bodies without an enclosing loop context: Extension 11 supports
-//! interruptions in `loop`, not `for`.
 //!
-//! ## Encoding
+//! ## Tests
 //!
-//! ```text
-//! initialize broke = false; check entry invariants
-//! havoc modified variables; assume invariants
-//! choose the first enabled loop case, or exit when none is enabled
-//! ```
-//!
-//! Each enabled case checks and snapshots its variant, if supplied. Normal
-//! completion and continue check invariant preservation and strict decrease;
-//! break sets `broke = true` and checks exit invariants without a decrease
-//! check. Only break and the no-enabled-case path reach the code after the
-//! loop. Nested loops establish their own targets and `broke` binding.
-//!
-//! ## Translation order and tests
-//!
-//! Continuations are built backwards, so translation can visit unreachable
-//! suffixes after an interruption. Those suffixes are discarded from final
-//! IVL/SMT, although unsupported constructs can still cause translation errors.
 //! `tests/ext-11-*.slang` and the loop unit tests cover exits, continuations,
 //! nesting, contextual `broke`, and invariant/variant failures.
 

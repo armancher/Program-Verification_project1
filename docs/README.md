@@ -12,7 +12,7 @@ types and functions document their local responsibilities next to the code.
 | `domains` | Feature 5: declarations, axiom safety, and trusted assumptions |
 | `functions` | Feature 6: definition checks, call-local induction, and publication |
 | `functions::termination` | Inferred ranking measures, lexical call scopes, and rejected mutual recursion |
-| `loops` | Feature 11: break/continue targets and contextual `broke`; also the shared loop/for encoders |
+| `loops` | Core B and Features 1, 4, 8, 11: loop abstraction, for encodings, variants, and interruptions |
 | `methods` | Feature 2: modular method calls and partial correctness |
 | `scopes` / `substitution` | Lexical declaration names and capture-avoiding expression substitution |
 | `well_definedness` | Division/modulo safety and function-call preconditions |
@@ -22,7 +22,10 @@ types and functions document their local responsibilities next to the code.
 Feature overviews explain the pipeline, assumptions, limits, and tests. Local
 comments explain non-obvious implementation choices rather than repeat Rust
 syntax. Keep encoding details next to the code instead of duplicating them in
-this index. `core-c.md` describes the cross-cutting diagnostic policy.
+this index. [Error reporting](core-c.md) describes the cross-cutting diagnostic
+policy. The [root README](../README.md) lists implemented features and run
+commands; the [original assignment](project-specification.md) is preserved
+separately from implementation documentation.
 
 Generate the complete documentation, including private implementation modules,
 with:
