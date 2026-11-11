@@ -30,6 +30,7 @@
 //! prove those obligations without assuming any domain axiom
 //! retain only proved safety formulas as global lemmas
 //! assert every original axiom
+//! verify user-defined functions and publish their successful facts
 //! verify each method in its own scope
 //! ```
 //!
@@ -39,6 +40,9 @@
 //! original axiom is still asserted after a failed safety check so that the
 //! verifier reports the originating error without producing failures caused
 //! merely by a missing assumption.
+//! Safety queries are independent: successful checks are asserted only after
+//! the entire batch finishes, not used to justify other checks in that batch.
+//! Once retained, those lemmas remain available to function and method proofs.
 //!
 //! Axioms are trusted assumptions. The verifier deliberately does not attempt
 //! to prove that the complete set of axioms is consistent.
@@ -54,8 +58,9 @@
 //! ## Tests
 //!
 //! The `tests/domain-*.slang` integration tests cover abstract symbols,
-//! quantified custom sorts, properties implied and not implied by axioms, and
-//! an axiom whose expression is not well-defined.
+//! quantified custom sorts, properties implied by axioms, and an axiom whose
+//! expression is not well-defined. `domain-readme-bad.slang` currently yields
+//! an `unknown` warning, not a confirmed counterexample.
 
 use slang::ast::DomainAxiom;
 use slang_ui::prelude::*;

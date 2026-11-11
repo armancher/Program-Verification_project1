@@ -7,6 +7,19 @@
 //! call, whose argument safety and preconditions were already proved without
 //! induction facts. No result/contract hypothesis or definition of the current
 //! function is introduced here. Abstract functions have no body to check.
+//! Successful trials authorize the induction/publication stages; their
+//! nonnegativity and decrease formulas are not retained as solver lemmas.
+//!
+//! ## Measures and limits
+//!
+//! For integer parameters `p`, `q` and requirement constants `k` (plus zero),
+//! try `p - k`, `k - p`, and `p - q`. Substitute every actual argument into the
+//! whole measure at a call, including parameters used as bounds. The search
+//! is incomplete: arbitrary expressions and lexicographic measures are not
+//! inferred. Cycles between distinct function bodies are rejected before any
+//! facts are published; a direct self-edge is checked by measure inference.
+//!
+//! ## Scope preservation
 //!
 //! Entry formals are renamed to internal proof-only names using the existing
 //! simultaneous capture-avoiding substitution. This keeps the current measure
@@ -174,7 +187,9 @@ fn candidates(function: &Function) -> Vec<Expr> {
 /// A call keeps the lexical ordering of guards and binders. Flattening these
 /// into a conjunction under all binders could capture an outer guard's name.
 struct RecursiveCall {
+    /// Actual arguments after entry formals have been renamed for the proof.
     args: Vec<Expr>,
+    /// Guards and local binders from the outermost scope to the call site.
     context: Vec<CallScope>,
 }
 
@@ -185,6 +200,7 @@ enum CallScope {
 }
 
 impl RecursiveCall {
+    /// Wraps a check from the call site back out through its lexical scopes.
     fn in_context(&self, mut formula: Expr) -> Expr {
         for scope in self.context.iter().rev() {
             formula = match scope {

@@ -1,9 +1,10 @@
 //! # Loops: Core Feature B and Extensions 1, 4, 8 and 11
 //!
-//! Every iterating construct in slang is encoded here. Five features share one
-//! module because they share one idea: a loop cannot be executed, so it is
-//! replaced by checks about a single arbitrary iteration, with the invariant as
-//! the only information crossing the loop boundary.
+//! This module groups the loop and for encoders. Unbounded loops are verified
+//! through one arbitrary iteration rather than executed: invariants summarize
+//! modified variables at the loop head, while unwritten variables retain their
+//! facts. Literal-bounded for loops instead use exact unrolling. Break paths
+//! retain their guards and body assignments when reaching the code after a loop.
 //!
 //! | feature | what this module adds |
 //! |---|---|
@@ -28,7 +29,7 @@
 //! body never writes are deliberately not havocked, so facts about them survive
 //! the loop and framing is implicit.
 //!
-//! `assume false` ends each body branch. That branch's only job was to
+//! Without a break, `assume false` ends each body branch. Its job was to
 //! re-establish the invariant; without the cut, verification would continue
 //! into the code after the loop on a path where the loop had not exited.
 //!
@@ -68,8 +69,8 @@
 //!
 //! ## Extension 1: bounded `for`
 //!
-//! A constant range has a known iteration count, so [`unroll`] emits the body
-//! once per value with the index bound by an ordinary assignment. Nothing is
+//! Literal numeral bounds have a known iteration count, so [`unroll`] emits
+//! the body once per value with the index bound by an assignment. Nothing is
 //! havocked and no invariant is required, which is why
 //! `for i in 0..10 { acc := acc + i }; assert acc == 45` verifies with no
 //! annotation — something the invariant encoding cannot do, and the reason both
@@ -77,11 +78,15 @@
 //!
 //! Invariants are not required but are checked: before each iteration, and once
 //! more after the last one with the index at its exit value. `MAX_UNROLL`
-//! bounds the expansion so a large constant cannot produce an unusable query.
+//! limits expansion to 1024 iterations to bound verification-condition size.
+//! If supplied, the variant is checked before each unrolled iteration and its
+//! decrease is compared between successive iteration entries. The symbolic
+//! for encoding instead checks decrease after the body and generated step.
 //!
 //! ## Extension 4: unbounded `for`
 //!
-//! When the bounds mention variables the iteration count is unknown, so
+//! Other bound expressions use the invariant-based encoding. In particular,
+//! when the bounds mention variables the iteration count is unknown, so
 //! [`for_with_invariants`] lowers to the Core B encoding with a generated
 //! guard, a generated step, and one generated invariant:
 //!
@@ -98,17 +103,16 @@
 //! to a variable the range mentions.
 //!
 //! Termination needs no proof on either path: the index increases by one toward
-//! a fixed limit. A `decreases` clause is nevertheless checked rather than
-//! ignored, because it is an expression the programmer wrote and every other
-//! expression in the language is checked for well-definedness.
+//! a fixed limit. A supplied `decreases` clause is nevertheless checked for
+//! well-definedness, nonnegativity, and decrease rather than silently ignored.
 //!
 //! ## Extension 11: `break` and `continue`
 //!
 //! Loop bodies are translated with explicit continuations. A sequence builds
 //! the continuation first, then translates the command in front of it; an
 //! interruption simply discards the continuation it was handed, so code after a
-//! `break` does not appear in the generated IVL at all. No flag is tested at
-//! each statement and no branching is added.
+//! `break` does not appear in that path's final IVL. No flag is tested at each
+//! statement; the existing choice structure keeps other paths' continuations.
 //!
 //! [`LoopContext`] carries the nearest enclosing loop's two destinations.
 //! Normal completion and `continue` re-establish the invariant, check the
@@ -440,12 +444,11 @@ pub(crate) fn for_to_ivl(
 
     match (&start.kind, &end.kind) {
         (ExprKind::Num(first), ExprKind::Num(limit)) => {
-            unroll(name, *first, *limit, invariants,variant, body, span)
+            unroll(name, *first, *limit, invariants, variant, body, span)
         }
-        _ => for_with_invariants(name, start, end, invariants,variant, body, span),
+        _ => for_with_invariants(name, start, end, invariants, variant, body, span),
     }
 }
-
 
 fn unroll(
     name: &Name,

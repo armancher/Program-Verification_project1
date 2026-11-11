@@ -1,84 +1,87 @@
 //! # Extension Feature 6: user-defined functions
 //!
-//! User-defined functions are total SMT functions. All signatures are declared
-//! before any definition is checked, so recursive calls and calls to later
-//! declarations can be translated. A function's logical facts are published
-//! only after every required verification step succeeds.
+//! Functions are represented by total SMT symbols. Concrete definitions are
+//! checked before their logical facts are published; abstract functions supply
+//! trusted contracts. All signatures are declared first, allowing forward
+//! references without assuming an unchecked definition or postcondition.
 //!
-//! For a function `f(args)` with requirements `R`, body `B`, and an `ensures`
-//! clause `E`, the concrete-function pipeline proves:
+//! ## Definition pipeline
+//!
+//! For requirements `R`, body `B`, and each postcondition `E`:
 //!
 //! ```text
-//! forall args :: def(R)
-//! forall args :: def(R) ==> R ==> def(B)
-//! forall args :: def(R) ==> R ==> def(E[result := f(args)])
-//! forall args :: def(R) ==> R ==> def(B) ==> def(E[result := B])
-//! forall args :: def(R) ==> R ==> def(B) ==> def(E[result := B])
-//!                ==> E[result := B]
+//! reject cycles between distinct function bodies
+//! prove def(R) without assuming R
+//! under R and proved requirement checks, prove def(E[result := f(args)])
+//! for a concrete body:
+//!     prove def(B), including call preconditions, without induction facts
+//!     prove recursive termination before using induction facts
+//!     for each E independently:
+//!         prove its safety checks with result replaced by B
+//!         use those proved checks to prove E[result := B]
+//! publish facts only if every required check succeeds
 //! ```
 //!
-//! Body safety, including recursive-call preconditions, is checked without
-//! the current function's candidate contract. Only after all body safety
-//! checks pass and termination is proved do we collect induction facts at
-//! actual recursive calls. Each
-//! fact has the form `path && R[args := actuals] ==> E[result := f(actuals)]`.
-//! These facts are additional pointwise antecedents of the last two checks,
-//! inside the same `forall args`; they are never separate universal solver
-//! assumptions. Thus a call in one branch cannot justify another branch or
-//! make an inconsistent contract prove its own base case. The definition
-//! equation is likewise unavailable during these checks.
+//! Proofs universally quantify formal parameters. Safety is collected before
+//! substituting `B` into postconditions, so the return expression's own safety
+//! is not checked twice. Only proved safety checks are reused in later proofs.
+//! Abstract functions omit body, termination, and implementation checks.
 //!
-//! If every check succeeds, the verifier atomically publishes the proved
-//! safety lemmas, the guarded definition
-//! `forall args :: R ==> f(args) == B`, and guarded postconditions
-//! `forall args :: R ==> E[result := f(args)]`. Guarding both facts leaves a
-//! partial function unconstrained outside its precondition. At a valid call,
-//! the call-site check establishes `R`, after which the published postcondition
-//! is available for modular reasoning. Abstract functions omit the
-//! body-related checks and definition equation, but still require their
-//! requirements and postconditions to be well-defined under the same guard.
-//! As with domain axioms, the verifier does not check consistency of these
-//! trusted global contracts on legal inputs. A contradictory contract can
-//! therefore still make the global SMT context inconsistent.
+//! ## Recursive reasoning
 //!
-//! Signatures are available for forward references, but verified facts are
-//! published in source order. Self-recursion is supported through the
-//! call-local induction hypotheses above. Cycles between distinct function
-//! bodies are detected before any function facts are published and rejected
-//! explicitly. Proofs needing facts of a later declaration remain incomplete.
+//! After body safety and termination succeed, each direct recursive call
+//! contributes `path && R[actuals] ==> E[result := f(actuals)]`. These facts
+//! guard the implementation proofs under the same formal-parameter binders;
+//! they are not independent universal solver assumptions. The current
+//! definition is unavailable, and a recursive contract cannot justify its own
+//! call's legality or hide an incorrect base case.
 //!
-//! # Recursive termination without new slang annotations
+//! [`termination`] searches for one integer-difference measure that is
+//! nonnegative on entry and decreases at every recursive call. Failure to
+//! find one prevents publication; it does not establish divergence. This gate
+//! also prevents nonterminating recursion from circularly justifying an
+//! inconsistent contract or introducing an inconsistent defining equation.
 //!
-//! [`termination`] tries integer differences `p - k`, `k - p`, and `p - q`,
-//! where `p`, `q` are distinct integer parameters and `k` is zero or an integer
-//! constant occurring in the requirements. One measure must be nonnegative
-//! under the requirements and strictly decrease at every direct recursive call
-//! on its evaluation path. Call legality is established first and supplies
-//! nonnegativity for the next invocation. Neither check uses the current
-//! candidate postconditions. Failed/unknown candidate trials are silent;
-//! failure of all candidates is a source error and prevents publication.
+//! ## Publication and calls
 //!
-//! Without this gate, recursion could circularly justify an inconsistent
-//! contract (for example `ensures false` with an unconditional self-call),
-//! poisoning the global solver. Inconsistent defining equations are another
-//! risk. Abstract contracts remain trusted, as are domain axioms; no general
-//! consistency check is performed for them.
+//! Successful concrete verification publishes proved safety lemmas, the
+//! definition `forall args :: R ==> f(args) == B`, and each postcondition
+//! `forall args :: R ==> E[result := f(args)]`. Outside `R` these facts impose
+//! no definition or postcondition. A failed function contributes only its
+//! previously declared signature. Abstract contracts, like domain axioms,
+//! remain trusted: their consistency is not checked.
 //!
-//! The search is deliberately incomplete: more complex or lexicographic
-//! measures and mutual recursion are unsupported. slang itself is unchanged;
-//! it has no function `decreases` field. Such a field could make the measure
-//! explicit and support additional cases without heuristic inference.
-//! Limited-function encoding to control SMT unfolding is a separate,
-//! unimplemented refinement, not a proof of source-function termination.
+//! The following distinguishes pointwise proof assumptions from global lemmas:
 //!
-//! Requiring call legality without induction facts is conservative: a legal
-//! call whose precondition needs an earlier recursive result may be rejected.
+//! | Fact | Reused locally | Published after complete success |
+//! |---|---|---|
+//! | Proved requirement safety | Public contract safety, body, and implementation proofs | Yes |
+//! | Proved body safety | Implementation safety and postcondition proofs | Yes |
+//! | Proved public safety of `E[result := f(args)]` | Gates implementation checking; not added to its assumptions | Yes |
+//! | Proved implementation safety of `E[result := B]` | Only that postcondition's truth proof | No |
+//! | Guarded recursive-call contracts | Implementation safety and truth proofs after the termination gate | No |
 //!
-//! Function calls are handled by [`crate::well_definedness`]: actual arguments
-//! are checked recursively, formal parameters are simultaneously substituted
-//! in every requirement, and each instantiated requirement becomes a safety
-//! check at the call site. Bodies and postconditions are not expanded there;
-//! the SMT solver instantiates the published universal axioms.
+//! Local assumptions stay inside the proof's formal-parameter quantifier.
+//! Global safety lemmas retain their proof guards and universal binders; they
+//! are not unguarded facts about arbitrary inputs. Failed/unknown checks are
+//! never retained, and any required failure prevents all publication for that
+//! function. One postcondition's truth is not used to prove another.
+//!
+//! [`crate::well_definedness`] checks actual arguments and simultaneously
+//! substitutes them into the callee's requirements. Calls remain expressions;
+//! the solver uses the published axioms rather than an inlined call body.
+//!
+//! ## Limits and tests
+//!
+//! Function facts are published in source order. Proofs needing a later
+//! declaration's facts may fail. Mutual recursion is rejected explicitly;
+//! complex and lexicographic termination measures are unsupported. Call
+//! legality cannot rely on an earlier recursive result's candidate contract.
+//! No slang syntax is changed. Limited unfolding to control solver matching
+//! loops is not implemented and is distinct from termination checking.
+//!
+//! `tests/function-*.slang` covers concrete/abstract functions, call safety,
+//! recursive contracts, inferred termination, and rejected mutual recursion.
 
 use crate::obligation::Obligation;
 use crate::{encode_obligations, smt_encoding, substitution, verify_obligations, well_definedness};
@@ -239,9 +242,8 @@ where
                     .iter()
                     .map(|check| check.formula.clone()),
             );
-            // A candidate contract must never establish its own call's
-            // legality. Collect facts only after every body check succeeds;
-            // keep them under the same formal binders as the proof target.
+            // Use induction facts only after requirement/body safety and the
+            // termination gate pass. Keep them under the proof's formals.
             if requirement_result.all_proved && body_result.all_proved {
                 collect_recursive_call_facts(body, function, None, &mut implementation_assumptions);
             }
@@ -373,6 +375,7 @@ where
     })
 }
 
+/// Builds the symbolic call used to express the public contract and definition.
 fn call_with_formals(function: &Function, function_ref: FunctionRef) -> Expr {
     let arguments = function
         .args
@@ -471,11 +474,13 @@ fn extend_path(guard: Option<&Expr>, condition: &Expr) -> Expr {
     }
 }
 
+/// Guards the defining equation so illegal inputs remain unspecified.
 fn definition(function: &Function, call: &Expr, body: &Expr, requirements: &[Expr]) -> Expr {
     let equation = call.eq(body);
     guarded_contract(&function.args, requirements, equation).with_span(function.span)
 }
 
+/// Closes a public fact as `forall formals :: requirements ==> formula`.
 fn guarded_contract(formals: &[slang::ast::Var], requirements: &[Expr], formula: Expr) -> Expr {
     let guarded = conjunction(requirements)
         .map(|requirements| requirements.imp(&formula))

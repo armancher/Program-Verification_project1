@@ -11,13 +11,11 @@
 //! assume E[formals := @pv_arg, result := x]   # ...except what E states
 //! ```
 //!
-//! Mutual and self recursion need no special treatment. Every method is
-//! verified against its own contract independently, and a call consults only
-//! contracts, so there is no circularity to break. This is why methods are far
-//! simpler than the user-defined functions of Extension 6: a function publishes
-//! its *definition* as an SMT axiom, so an unverified body would poison the
-//! solver and the pipeline has to order and gate publication. A method
-//! publishes nothing.
+//! Self and mutual recursion use the same modular call rule. Each method body
+//! is verified independently against its contract. This proves partial
+//! correctness: the postcondition describes a call if it returns, not whether
+//! it terminates. Method calls add local assumptions after their precondition
+//! checks; they publish no global definition or contract axioms.
 
 use crate::ivl::IVLCmd;
 use crate::{prepend_checks, substitution};

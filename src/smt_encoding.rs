@@ -6,7 +6,7 @@
 //! `exists vars :: G` becomes `!(forall vars :: !G)`.
 //!
 //! This is a classical logical equivalence, not a change to well-definedness
-//! policy. Safety checks, substitutions, and WP operate on the original AST;
+//! policy. Safety checks, substitutions, and WP run before this rewrite;
 //! only the final solver input is adapted. Bound names, types, references, and
 //! source spans are preserved, and no dependency source is modified.
 
