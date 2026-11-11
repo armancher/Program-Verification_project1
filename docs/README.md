@@ -22,3 +22,23 @@ Unit tests for translation and loop encoding are grouped in `src/tests/`,
 where they can access private implementation details. End-to-end verifier
 tests remain in the top-level `tests/` directory. Small module-local unit
 tests, such as those for substitution, stay next to their implementation.
+
+## File-based test runner
+
+`tests/tests.rs` runs the verifier on each `.slang` file. Result validation lives
+in `tests/support/mod.rs` and is also exercised by `tests/runner_regressions.rs`,
+a separate integration-test target automatically run by `cargo test`.
+
+The runner first checks `TestResult::error()`. Any internal error means analysis
+did not complete, so the test fails with the input path and the original error
+details. This applies even if no source reports were emitted, or if all reports
+emitted before interruption match the expected lines. An empty report list alone
+is not evidence of successful verification.
+
+Only after this check does the runner compare report lines with `@CheckError`
+markers using the existing convention. Expected verification errors still pass
+negative tests; internal errors cannot be made expected with `@CheckError`.
+Warning/`unknown` handling is unchanged by this fix and remains a separate concern.
+
+The runner regressions cover a verified program, an expected assertion failure,
+an internal error with no reports, and an internal error after an expected report.
