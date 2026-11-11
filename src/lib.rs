@@ -205,9 +205,7 @@ impl slang_ui::Hook for App {
         // Function facts are published atomically by the feature pipeline:
         // an invalid function leaves its signature declared but contributes no
         // safety lemma, definition equation, or postcondition axiom.
-        for function in file.functions() {
-            functions::verify(cx, &mut solver, file, function.as_ref())?;
-        }
+        functions::verify_all(cx, &mut solver, file)?;
 
         // iterate all methods
         for m in file.methods() {

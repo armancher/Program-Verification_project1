@@ -19,7 +19,8 @@
 //!
 //! Body safety, including recursive-call preconditions, is checked without
 //! the current function's candidate contract. Only after all body safety
-//! checks pass do we collect induction facts at actual recursive calls. Each
+//! checks pass and termination is proved do we collect induction facts at
+//! actual recursive calls. Each
 //! fact has the form `path && R[args := actuals] ==> E[result := f(actuals)]`.
 //! These facts are additional pointwise antecedents of the last two checks,
 //! inside the same `forall args`; they are never separate universal solver
@@ -42,21 +43,31 @@
 //!
 //! Signatures are available for forward references, but verified facts are
 //! published in source order. Self-recursion is supported through the
-//! call-local induction hypotheses above; mutually recursive functions, or a
-//! function proof that needs the contract of a later declaration, require a
-//! separate dependency/SCC pipeline and are not implemented here.
+//! call-local induction hypotheses above. Cycles between distinct function
+//! bodies are detected before any function facts are published and rejected
+//! explicitly. Proofs needing facts of a later declaration remain incomplete.
 //!
-//! # Limitation: recursive termination is not checked
+//! # Recursive termination without new slang annotations
 //!
-//! No termination measure is inferred or checked for recursive functions;
-//! slang does not accept `decreases` on function declarations. Successful
-//! verification therefore does not establish termination or the existence of
-//! a model for arbitrary recursive equations. For example, an equation such
-//! as `f(x) == !f(x)` for a Boolean function is inconsistent and could make
-//! unrelated obligations verify after publication. Call-local induction facts
-//! fix overly broad use of candidate contracts, but do not remove this
-//! separate soundness limitation. The README does not explicitly request a
-//! function-termination check; that omission is not a soundness guarantee.
+//! [`termination`] tries integer differences `p - k`, `k - p`, and `p - q`,
+//! where `p`, `q` are distinct integer parameters and `k` is zero or an integer
+//! constant occurring in the requirements. One measure must be nonnegative
+//! under the requirements and strictly decrease at every direct recursive call
+//! on its evaluation path. Call legality is established first and supplies
+//! nonnegativity for the next invocation. Neither check uses the current
+//! candidate postconditions. Failed/unknown candidate trials are silent;
+//! failure of all candidates is a source error and prevents publication.
+//!
+//! Without this gate, recursion could circularly justify an inconsistent
+//! contract (for example `ensures false` with an unconditional self-call),
+//! poisoning the global solver. Inconsistent defining equations are another
+//! risk. Abstract contracts remain trusted, as are domain axioms; no general
+//! consistency check is performed for them.
+//!
+//! The search is deliberately incomplete: more complex or lexicographic
+//! measures and mutual recursion are unsupported. slang itself is unchanged;
+//! it has no function `decreases` field. Such a field could make the measure
+//! explicit and support additional cases without heuristic inference.
 //! Limited-function encoding to control SMT unfolding is a separate,
 //! unimplemented refinement, not a proof of source-function termination.
 //!
@@ -73,6 +84,9 @@ use crate::obligation::Obligation;
 use crate::{encode_obligations, smt_encoding, substitution, verify_obligations, well_definedness};
 use slang::ast::{Expr, ExprKind, Function, FunctionRef, Op, Quantifier, Specification};
 use slang_ui::prelude::*;
+
+#[path = "function_termination.rs"]
+mod termination;
 
 /// Declares every user-defined function signature without adding logical
 /// constraints. Doing this before verification supports recursion and forward
@@ -91,9 +105,33 @@ where
     Ok(())
 }
 
+/// Rejects unsupported mutual recursion before publication, then verifies
+/// remaining functions in source order. All signatures were declared earlier.
+pub(crate) fn verify_all<'st, B>(
+    cx: &'st slang_ui::Context,
+    solver: &mut smtlib::Solver<'st, B>,
+    file: &slang::SourceFile,
+) -> Result<()>
+where
+    B: smtlib::Backend,
+{
+    let unsupported = termination::mutually_recursive(file);
+    for function in file.functions() {
+        if unsupported.contains(function.name.as_str()) {
+            cx.error(
+                function.name.span,
+                "Mutually recursive functions are not supported",
+            );
+        } else {
+            verify(cx, solver, file, &function)?;
+        }
+    }
+    Ok(())
+}
+
 /// Verifies one function and publishes its facts only if the whole pipeline
-/// succeeds.
-pub(crate) fn verify<'st, B>(
+/// succeeds. The file-wide call graph has already excluded mutual recursion.
+fn verify<'st, B>(
     cx: &'st slang_ui::Context,
     solver: &mut smtlib::Solver<'st, B>,
     file: &slang::SourceFile,
@@ -184,6 +222,16 @@ where
             succeeded &= body_result.all_proved;
             body_safety_lemmas.extend(body_result.proved_lemmas);
 
+            // Termination must not be justified by the candidate contract.
+            // Safety failures already prevent publication; avoid trying to
+            // establish a ranking measure from ill-defined requirements/body.
+            if requirement_result.all_proved
+                && body_result.all_proved
+                && !termination::prove(cx, solver, function, body, &entry_assumptions)?
+            {
+                return Ok(());
+            }
+
             let mut implementation_assumptions = entry_assumptions;
             implementation_assumptions.extend(
                 body_result
@@ -194,7 +242,7 @@ where
             // A candidate contract must never establish its own call's
             // legality. Collect facts only after every body check succeeds;
             // keep them under the same formal binders as the proof target.
-            if body_result.all_proved {
+            if requirement_result.all_proved && body_result.all_proved {
                 collect_recursive_call_facts(body, function, None, &mut implementation_assumptions);
             }
 

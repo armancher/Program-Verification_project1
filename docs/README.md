@@ -36,20 +36,45 @@ implement Extension Feature 10. Unreachable branches are checked as well.
 
 Function recursion uses call-local induction facts, documented in `functions`.
 Body safety and recursive-call preconditions are proved first without the
-current candidate contract. Only then are guarded facts collected at actual
+current candidate contract. Termination is then checked. Only after those
+checks pass are guarded facts collected at actual
 recursive calls and included inside the implementation proof's formal-parameter
 quantifier. They are not separate global assumptions and cannot justify the
 function's base case. A failed function still publishes no logical facts.
-This does not add termination checking or mutual-recursion support.
 
-Known limitation: recursive function termination and the existence of a model
-for recursive equations are not checked. The input language does not allow a
-function `decreases` annotation. An inconsistent recursive equation can therefore
-compromise soundness when published; call-local induction facts do not solve
-this separate issue. This limitation is retained explicitly, not treated as a
-guarantee that the assignment permits such inputs. See the `functions` rustdoc
-for details. Limited unfolding addresses solver behavior, not this termination
-proof obligation.
+The `functions::termination` module documents conservative termination
+inference without changes to slang. It tries `p - k`, `k - p`, and `p - q`,
+where `p` and `q` are distinct integer parameters and `k` is zero or an integer
+constant in the requirements (including negative constants). A single measure
+must be nonnegative under the preconditions and strictly decrease at every
+recursive call under its path guards. All arguments are substituted together,
+so a parameter used as a bound is not mistakenly treated as fixed. Quantified
+call contexts retain their scopes and current entry parameters have separate
+internal proof names. These queries use no candidate recursive postcondition.
+Failed/unknown candidates are silent; if none works, one source error is
+reported at the function name and no facts are published. This is an incomplete
+search, not a claim that the rejected function necessarily diverges.
+
+Before verifying any function, body-call cycles through distinct functions
+are detected and rejected explicitly. Direct self-recursion uses the measure
+search; acyclic functions need no measure. Mutual recursion, lexicographic
+measures, and arbitrary ranking expressions remain unsupported. A future
+function `decreases` field could let the programmer supply more general
+measures, but the provided language is not modified here.
+
+Without termination checking, recursion could circularly justify an
+inconsistent contract or publish an inconsistent recursive equation, poisoning
+unrelated solver queries. The termination gate prevents publication in those
+cases. Abstract function contracts and domain axioms remain trusted; their
+consistency is not checked. Limited unfolding is a separate solver-performance
+technique, not a proof of source-function termination.
+
+Regressions cover increasing/decreasing parameters, nonzero/negative limits,
+parameter differences with both bounds changing, nondecreasing recursion,
+missing lower bounds, incompatible measures across branches, contradictory
+contracts/equations, and mutual cycles. Existing function examples remain in
+the suite; the README's increasing recursive call now fails at termination,
+while a terminating recursive example separately tests an incorrect base case.
 
 Generate the complete documentation, including private implementation modules,
 with:
