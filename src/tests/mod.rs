@@ -4,3 +4,4 @@
 
 mod loop_tests;
 mod translation_tests;
+mod well_definedness_tests;

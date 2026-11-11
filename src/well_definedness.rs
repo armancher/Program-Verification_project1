@@ -1,3 +1,16 @@
+//! Safety checks for partial expressions, preserving their source locations.
+//!
+//! Implications and conditional expressions guard checks on the paths that
+//! evaluate them. At a quantifier boundary, checks are collected with fresh
+//! local guards, universally quantified, and only then guarded by the outer
+//! condition. This keeps outer free variables outside the quantifier's scope,
+//! even when a bound variable has the same name. Guards introduced inside the
+//! quantified body remain inside it.
+//!
+//! For both forall and exists, safety is conservatively required at every
+//! bound value. This deliberately prioritizes soundness over completeness for
+//! existential expressions.
+
 use crate::ivl::IVLCmd;
 use crate::obligation::Obligation;
 use crate::substitution;
@@ -79,13 +92,19 @@ fn collect_checks(expr: &Expr, guard: Option<&Expr>, checks: &mut Vec<Check>) {
         }
         ExprKind::Quantifier(_, variables, body) => {
             let mut body_checks = Vec::new();
-            collect_checks(body, guard, &mut body_checks);
+            // Do not move an outer guard under these binders: it could contain
+            // a free variable with the same name. Rebuild only local guards
+            // while traversing the body, then apply the outer guard below.
+            collect_checks(body, None, &mut body_checks);
 
             // Conservatively require the body to be well-defined for every
             // value, for both universal and existential quantifiers.
-            checks.extend(body_checks.into_iter().map(|check| Check {
-                condition: Expr::quantifier(Quantifier::Forall, variables, &check.condition),
-                ..check
+            checks.extend(body_checks.into_iter().map(|check| {
+                let quantified = Expr::quantifier(Quantifier::Forall, variables, &check.condition);
+                Check {
+                    condition: apply_guard(guard, &quantified),
+                    ..check
+                }
             }));
         }
         ExprKind::FunctionCall { args, function, .. } => {
